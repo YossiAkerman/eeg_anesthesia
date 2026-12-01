@@ -1,0 +1,5 @@
+subject_id,condition,channel,start_sample,end_sample,gap_length_samples,gap_duration_ms,gap_category,action,n_samples_filled,reason
+014,IFT,Ch16,15401,15413,13,26.0,Short,pchip,13,"gap is at most 100 ms, one cycle at 10 Hz, filled with local PCHIP"
+014,IFT,Ch16,15470,15498,29,58.0,Short,pchip,29,"gap is at most 100 ms, one cycle at 10 Hz, filled with local PCHIP"
+014,IFT,Ch17,0,15920,15921,31842.0,Complete,skipped,0,channel has no recorded samples
+014,IFT,Ch18,0,15920,15921,31842.0,Complete,skipped,0,channel has no recorded samples

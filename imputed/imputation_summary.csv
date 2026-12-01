@@ -1,0 +1,7 @@
+subject_id,condition,n_missing_original,n_linear_samples,n_pchip_samples,n_bridge_samples,n_bridge_gaps,n_cross_channel_samples,n_cross_channel_gaps,n_missing_remaining,n_skipped_gaps
+014,Baseline,30002,0,0,0,0,0,0,30002,2
+014,IFT,31884,0,42,0,0,0,0,31842,2
+014,Cut,316662,12,7597,8900,91,151,1,300002,2
+015,Baseline,30002,0,0,0,0,0,0,30002,2
+015,IFT,152366,0,48,0,0,185,3,152133,3
+015,Cut,472310,183,41568,100292,637,30265,190,300002,2
