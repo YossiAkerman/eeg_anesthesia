@@ -1,0 +1,10 @@
+numpy==2.5.2
+pandas==2.2.2
+scipy==1.16.3
+matplotlib==3.9.2
+specparam==2.0.0rc7
+pytest==8.4.2
+
+# antropy is the reference for normalized Lempel-Ziv complexity, but the
+# installed build imports Numba, which does not load with NumPy 2.5.
+# eeg_analysis.py computes the same algorithm directly.
