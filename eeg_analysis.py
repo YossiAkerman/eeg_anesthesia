@@ -29,14 +29,16 @@ CROSS_CHANNEL_MIN_R2 = 0.25
 EPOCH_SECONDS = 10
 WELCH_NPERSEG = 1000
 BANDPASS_LOW_HZ = 1.0
-BANDPASS_HIGH_HZ = 40.0
+BANDPASS_HIGH_HZ = 60.0
 # Band edges are exact. Area is split at each edge, so bands do not share area.
+# Gamma stays 30–40 Hz. HighGamma is the 40–60 Hz range added to the analysis.
 FREQUENCY_BANDS = (
     ("Delta", 1, 4),
     ("Theta", 4, 8),
     ("Alpha", 8, 13),
     ("Beta", 13, 30),
     ("Gamma", 30, 40),
+    ("HighGamma", 40, 60),
 )
 FANO_Z_THRESHOLD = 2.0
 FANO_BIN_SECONDS = 0.008
@@ -749,7 +751,7 @@ def _channel_key(name):
 
 
 def bandpass_sos(sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Fourth-order Butterworth band-pass from 1 to 40 Hz."""
+    """Fourth-order Butterworth band-pass from 1 to 60 Hz."""
     return butter(
         4,
         [BANDPASS_LOW_HZ, BANDPASS_HIGH_HZ],
@@ -768,7 +770,7 @@ def _bandpass_pad_length(sos):
 
 
 def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Filter each continuous finite run from 1 to 40 Hz.
+    """Filter each continuous finite run from 1 to 60 Hz.
 
     The filter is a fourth-order Butterworth applied with sosfiltfilt.
     Forward-backward filtering pads the edges of each run, so samples near
@@ -1027,10 +1029,10 @@ def _power_at(f0, p0, f1, p1, frequency):
 
 
 def _band_powers_from_psd(frequencies, power):
-    """Split the 1–40 Hz trapezoids at the band edges.
+    """Split the 1–60 Hz trapezoids at the band edges.
 
-    The five band areas do not overlap and do not leave a gap. Their sum is
-    checked against one integral over the same 1–40 Hz interval.
+    The band areas do not overlap and do not leave a gap. Their sum is
+    checked against one integral over the same 1–60 Hz interval.
     """
     frequencies = np.asarray(frequencies, dtype=float)
     power = np.asarray(power, dtype=float)
@@ -1070,7 +1072,7 @@ def _band_powers_from_psd(frequencies, power):
     covered = float(sum(areas.values()))
     tolerance = 1e-6 * max(1.0, abs(total))
     if abs(covered - total) > tolerance:
-        raise ValueError("Band powers do not cover the 1–40 Hz integral.")
+        raise ValueError("Band powers do not cover the 1–60 Hz integral.")
     return areas, total
 
 
@@ -1080,12 +1082,12 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
     The segment is 1000 samples (2 seconds), so the bins are 0.5 Hz.
     Overlap is SciPy's default, half of that segment. Only finite epochs
     are measured. Absolute power is the band area. Relative power divides
-    by the 1–40 Hz area. Rows keep the subject, condition, channel, and
+    by the 1–60 Hz area. Rows keep the subject, condition, channel, and
     the original epoch start.
     """
     band_columns = [
         "subject_id", "condition", "channel", "start_sample", "band",
-        "absolute_power", "relative_power", "total_power_1_40",
+        "absolute_power", "relative_power", "total_power_1_60",
     ]
     spectrum_columns = [
         "subject_id", "condition", "channel", "start_sample", "frequency", "power",
@@ -1099,7 +1101,7 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
         frequencies, power = welch(values, fs=sampling_rate_hz, nperseg=nperseg)
         absolute, total = _band_powers_from_psd(frequencies, power)
         for frequency, value in zip(frequencies, power):
-            if 1 <= frequency <= 40:
+            if BANDPASS_LOW_HZ <= frequency <= BANDPASS_HIGH_HZ:
                 spectrum_rows.append({
                     "subject_id": epoch["subject_id"],
                     "condition": epoch["condition"],
@@ -1118,7 +1120,7 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
                 "band": name,
                 "absolute_power": value,
                 "relative_power": value / total if total > 0 else np.nan,
-                "total_power_1_40": total,
+                "total_power_1_60": total,
             })
     return pd.DataFrame(band_rows, columns=band_columns), pd.DataFrame(spectrum_rows, columns=spectrum_columns)
 
@@ -1128,10 +1130,12 @@ def spectral_exponent(spectra):
 
     specparam is used in fixed aperiodic mode, with peak width 1–6 Hz,
     minimum peak height 0.05, and at most 6 peaks. The fit is repeated on
-    1–40 Hz, 1–20 Hz, 20–40 Hz, and a 2–35 Hz sensitivity range. The 1 Hz
-    and 40 Hz edges sit on the filter cutoff, so the narrower range is a
-    check rather than a replacement. A failed fit stays in the table with
-    a missing exponent. The exponent is not a measure of consciousness.
+    1–60 Hz, which matches the filter, and on 1–40 Hz so the earlier range
+    can still be read. It is also fit on 1–20 Hz, 20–40 Hz, and a 2–35 Hz
+    sensitivity range. The 1 Hz and 60 Hz edges sit on the filter cutoff,
+    so the narrower range is a check rather than a replacement. A failed
+    fit stays in the table with a missing exponent. The exponent is not a
+    measure of consciousness.
     """
     from specparam import SpectralModel
 
@@ -1157,7 +1161,13 @@ def spectral_exponent(spectra):
     )
     fit_rows = []
     curve_rows = []
-    ranges = (("1-40 Hz", 1, 40), ("2-35 Hz", 2, 35), ("1-20 Hz", 1, 20), ("20-40 Hz", 20, 40))
+    ranges = (
+        ("1-60 Hz", 1, 60),
+        ("1-40 Hz", 1, 40),
+        ("2-35 Hz", 2, 35),
+        ("1-20 Hz", 1, 20),
+        ("20-40 Hz", 20, 40),
+    )
     for (subject_id, condition, channel), channel_spectrum in averaged.groupby(
         ["subject_id", "condition", "channel"]
     ):
@@ -1202,7 +1212,7 @@ def spectral_exponent(spectra):
                 "r_squared": r_squared,
                 "fit_note": note,
             })
-            if label == "1-40 Hz" and np.isfinite(exponent):
+            if label == "1-60 Hz" and np.isfinite(exponent):
                 fitted = 10 ** (offset - exponent * np.log10(frequencies[selected]))
                 for frequency, observed, predicted in zip(frequencies[selected], power[selected], fitted):
                     curve_rows.append({
@@ -1426,6 +1436,7 @@ def within_subject_comparison(band_power, exponents, lzc, fano, channel_epochs):
         subject_id = band_row.subject_id
         condition = band_row.condition
         channels = [] if band_row.matched_channels == "None" else band_row.matched_channels.split(", ")
+        exponent_1_60 = np.nan
         exponent_1_40 = np.nan
         exponent_2_35 = np.nan
         if len(exponents) and channels:
@@ -1434,8 +1445,11 @@ def within_subject_comparison(band_power, exponents, lzc, fano, channel_epochs):
                 & (exponents["condition"] == condition)
                 & (exponents["channel"].isin(channels))
             ]
+            full = part[part["frequency_range"] == "1-60 Hz"]["exponent"]
             wide = part[part["frequency_range"] == "1-40 Hz"]["exponent"]
             narrow = part[part["frequency_range"] == "2-35 Hz"]["exponent"]
+            if full.notna().any():
+                exponent_1_60 = float(full.mean())
             if wide.notna().any():
                 exponent_1_40 = float(wide.mean())
             if narrow.notna().any():
@@ -1474,6 +1488,8 @@ def within_subject_comparison(band_power, exponents, lzc, fano, channel_epochs):
             "mean_relative_alpha": band_row.Alpha,
             "mean_relative_beta": band_row.Beta,
             "mean_relative_gamma": band_row.Gamma,
+            "mean_relative_high_gamma": band_row.HighGamma,
+            "mean_exponent_1_60": exponent_1_60,
             "mean_exponent_1_40": exponent_1_40,
             "mean_exponent_2_35": exponent_2_35,
             "mean_lzc": mean_lzc,
@@ -1492,9 +1508,9 @@ def method_decisions():
         ("Channel-wise acceptance", "One channel's gap does not reject another channel.", "Channels in the same condition can rest on different windows."),
         ("Matched channels", "Cross-condition means use channels accepted in all three conditions.", "A channel missing from one condition drops out of the comparison."),
         ("Synchronized Fano set", "The set is every channel that is not empty in any condition.", "One empty channel, or gaps that do not overlap, makes Fano NOT READY."),
-        ("Band-pass 1–40 Hz", "Matches the original analysis plan. Each finite run is filtered alone.", "Forward-backward filtering affects samples near each run edge."),
-        ("Welch 2-second segments", "1000 samples give 0.5 Hz bins and the five planned bands.", "A 10-second epoch gives only a few Welch segments."),
-        ("Spectral exponent", "specparam fixed mode on the epoch-averaged PSD, plus a 2–35 Hz check.", "The exponent is not consciousness, and the 1 Hz and 40 Hz edges can bend it."),
+        ("Band-pass 1–60 Hz", "Each finite run is filtered from 1 to 60 Hz, so 40–60 Hz stays in the signal.", "Forward-backward filtering affects samples near each run edge. Power from 40 to 60 Hz can include muscle activity."),
+        ("Welch 2-second segments", "1000 samples give 0.5 Hz bins. HighGamma is the added 40–60 Hz band.", "A 10-second epoch gives only a few Welch segments."),
+        ("Spectral exponent", "specparam fixed mode on 1–60 Hz, with 1–40 Hz and 2–35 Hz kept for comparison.", "The exponent is not consciousness, and the 1 Hz and 60 Hz edges can bend it."),
         ("Normalized LZC", "Mean threshold and antropy's normalized complexity, computed with the same algorithm.", "This is binary-sequence complexity, not PCI. The antropy package cannot be imported here because Numba does not support the installed NumPy."),
         ("Fano factor", "Onset counts at |z| >= 2 in 8 ms bins.", "The threshold and bin are researcher choices. The onsets are not spikes."),
         ("Secondary reconstruction", "Artificial gaps are scored on held-out samples. Long bridges are off by default.", "Thresholds for donors, correlation, and R² are settings under test, not validated constants."),
@@ -1508,7 +1524,7 @@ def plot_observed_filter(original, filtered, channel, start_sample, end_sample):
     samples = np.arange(start_sample, end_sample + 1)
     fig, axis = plt.subplots(figsize=(10, 3.6))
     axis.plot(samples, original[channel].iloc[start_sample:end_sample + 1], color="black", linewidth=1, label="Original")
-    axis.plot(samples, filtered[channel].iloc[start_sample:end_sample + 1], color="#4C78A8", linewidth=1, label="Filtered 1–40 Hz")
+    axis.plot(samples, filtered[channel].iloc[start_sample:end_sample + 1], color="#4C78A8", linewidth=1, label="Filtered 1–60 Hz")
     axis.set_xlabel("Sample")
     axis.set_ylabel("EEG")
     axis.set_title(f"{channel}: filtering stops at the gap")
@@ -1590,7 +1606,7 @@ def plot_mean_psd(spectra, channel_epochs):
         axis.text(0.5, 0.5, "No channel is accepted in every condition", ha="center", va="center")
         axis.set_axis_off()
         return fig
-    axis.set_xlim(1, 40)
+    axis.set_xlim(BANDPASS_LOW_HZ, BANDPASS_HIGH_HZ)
     axis.set_xlabel("Frequency (Hz)")
     axis.set_ylabel("Mean power")
     axis.set_title("Welch PSD on channels accepted in every condition")
