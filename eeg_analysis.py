@@ -10,19 +10,10 @@ from scipy.signal import butter, sosfiltfilt, welch
 SAMPLING_RATE_HZ = 500
 CONDITION_ORDER = {"Baseline": 0, "IFT": 1, "Cut": 2}
 
-# At 500 Hz one sample is 2 ms, so 50 samples is 100 ms and 250 samples is 500 ms.
-# 100 ms is one cycle at 10 Hz. A hole of that length is filled from the samples
-# beside it. A longer hole tries the other channels first. If they cannot fill
-# it, the hole is still bridged from the samples beside it, so a recorded
-# channel is not left with a hole. A channel with no samples at all stays empty.
+# Gap cutoffs for this project, not values taken from the papers.
+# At 500 Hz, 50 samples is 100 ms and 250 samples is 500 ms.
 GAP_SHORT_MAX = 50
 GAP_MEDIUM_MAX = 250
-# One second of recorded samples on each side, used to learn the other channels.
-CROSS_CHANNEL_CONTEXT = 500
-CROSS_CHANNEL_MIN_DONORS = 3
-CROSS_CHANNEL_MAX_DONORS = 4
-CROSS_CHANNEL_MIN_CORRELATION = 0.30
-CROSS_CHANNEL_MIN_R2 = 0.25
 
 # Ten-second analysis settings. Change them here to rerun the metrics.
 EPOCH_SECONDS = 10
@@ -174,8 +165,7 @@ def classify_missing_gaps(dataset):
 
     One sample is Single, 2–50 is Short, 51–250 is Medium, and a longer
     partial gap is Long. A channel missing from start to end is Complete
-    and is counted separately, not as an ordinary gap. Filling uses 50 samples
-    for a local fill. Longer holes try the other channels, then a bridge.
+    and is counted separately, not as an ordinary gap.
     Returns a summary, one row per gap, and a stacked bar of ordinary gaps.
     """
     gap_rows = []
@@ -256,401 +246,166 @@ def classify_missing_gaps(dataset):
     return gap_summary, gap_details, fig
 
 
-# Step 3. Fill gaps from the recording itself. Do not trust a length label.
-
-
-def _labels_from_gaps(gaps):
-    """Subject and condition stored on the gap table, when that table was passed."""
-    if gaps is None or len(gaps) == 0:
-        return "", ""
-    subject_id = gaps["subject_id"].iloc[0] if "subject_id" in gaps.columns else ""
-    condition = gaps["condition"].iloc[0] if "condition" in gaps.columns else ""
-    return subject_id, condition
-
-
-def _line_between(values, start, end):
-    """Straight line across [start, end] from the nearest recorded samples."""
-    valid = np.flatnonzero(np.isfinite(values))
-    left = valid[valid < start][-1]
-    right = valid[valid > end][0]
-    index = np.arange(start, end + 1)
-    weight = (index - left) / (right - left)
-    return (1 - weight) * values[left] + weight * values[right]
-
-
-def _local_fill(values, start, end):
-    """Fill a hole of at most 100 ms from the recorded samples beside it.
-
-    One missing sample is the line between its two neighbors. A longer hole
-    uses PCHIP on at most 100 ms of recorded samples on each side, so the
-    shape comes from the neighborhood of the hole and not from the rest of
-    the recording. Returns the filled samples and the action name, or a
-    reason when the hole cannot be filled.
-    """
-    valid = np.flatnonzero(np.isfinite(values))
-    if len(valid) < 2 or valid[0] >= start or valid[-1] <= end:
-        return None, "skipped", "no recorded sample on both sides"
-    length = end - start + 1
-    if length == 1 or len(valid[valid < start]) < 2 or len(valid[valid > end]) < 2:
-        return _line_between(values, start, end), "linear", (
-            "filled on the line between the recorded samples on each side"
-        )
-    left = valid[valid < start][-GAP_SHORT_MAX:]
-    right = valid[valid > end][:GAP_SHORT_MAX]
-    index = np.concatenate([left, right])
-    estimated = np.asarray(
-        PchipInterpolator(index, values[index], extrapolate=False)(np.arange(start, end + 1)),
-        dtype=float,
-    )
-    if not np.all(np.isfinite(estimated)):
-        return None, "skipped", "local interpolation was not finite"
-    return estimated, "pchip", (
-        "gap is at most 100 ms, one cycle at 10 Hz, filled with local PCHIP"
-    )
-
-
-def _anchor_to_edges(estimated, values, start, end):
-    """Shift a fill so it meets the recorded sample on each side.
-
-    The other channels set the shape. A straight ramp removes the step that
-    would otherwise appear where the hole starts and where it ends.
-    """
-    estimated = np.asarray(estimated, dtype=float).copy()
-    left = values[start - 1] if start > 0 else np.nan
-    right = values[end + 1] if end + 1 < len(values) else np.nan
-    if not np.isfinite(left) and not np.isfinite(right):
-        return estimated
-    weight = np.linspace(0, 1, len(estimated)) if len(estimated) > 1 else np.array([0.5])
-    if not np.isfinite(left):
-        return estimated + (right - estimated[-1])
-    if not np.isfinite(right):
-        return estimated + (left - estimated[0])
-    return estimated + (1 - weight) * (left - estimated[0]) + weight * (right - estimated[-1])
-
-
-def _cross_channel_fill(original, channel_index, start, end):
-    """Fill a hole longer than 100 ms from other channels, or refuse it.
-
-    The other channels have to be recorded through the whole hole. Their
-    weights are learned from the real samples in the one second before the
-    hole and the one second after it. A channel is used only when it tracks
-    the target there. The hole stays missing when fewer than three channels
-    qualify, when those channels do not explain the target, or when the
-    result leaves the range already seen on the target.
-    """
-    n_samples, n_channels = original.shape
-    gap = np.arange(start, end + 1)
-    calib = np.concatenate([
-        np.arange(max(0, start - CROSS_CHANNEL_CONTEXT), start),
-        np.arange(end + 1, min(n_samples, end + 1 + CROSS_CHANNEL_CONTEXT)),
-    ])
-    target = original[:, channel_index]
-    recorded = np.isfinite(target[calib])
-    if len(calib) < 30 or int(recorded.sum()) < 30:
-        return None, "skipped", "not enough recorded samples beside the gap"
-
-    scores = []
-    for donor in range(n_channels):
-        if donor == channel_index or not np.all(np.isfinite(original[gap, donor])):
-            continue
-        both = recorded & np.isfinite(original[calib, donor])
-        if int(both.sum()) < 30:
-            continue
-        target_part = target[calib[both]]
-        donor_part = original[calib[both], donor]
-        if target_part.std() < 1e-8 or donor_part.std() < 1e-8:
-            continue
-        scores.append((abs(float(np.corrcoef(target_part, donor_part)[0, 1])), donor))
-    scores.sort(reverse=True)
-    donors = [donor for score, donor in scores if score >= CROSS_CHANNEL_MIN_CORRELATION]
-    donors = donors[:CROSS_CHANNEL_MAX_DONORS]
-    if len(donors) < CROSS_CHANNEL_MIN_DONORS:
-        return None, "skipped", (
-            "longer than 100 ms, and fewer than 3 other channels track this channel through the gap"
-        )
-
-    rows = recorded.copy()
-    for donor in donors:
-        rows &= np.isfinite(original[calib, donor])
-    n_rows = int(rows.sum())
-    if n_rows < max(40, 10 * len(donors)):
-        return None, "skipped", "not enough recorded samples beside the gap"
-
-    y = target[calib[rows]]
-    scale_source = original[calib[rows]][:, donors]
-    center = scale_source.mean(axis=0)
-    spread = scale_source.std(axis=0)
-    spread[spread < 1e-8] = 1.0
-    x_calib = np.column_stack([np.ones(n_rows), (scale_source - center) / spread])
-    penalty = np.eye(x_calib.shape[1]) * n_rows
-    penalty[0, 0] = 0.0
-    weights = np.linalg.solve(x_calib.T @ x_calib + penalty, x_calib.T @ y)
-    fitted = x_calib @ weights
-    total = float(np.sum((y - y.mean()) ** 2))
-    r2 = 1.0 - float(np.sum((y - fitted) ** 2)) / total if total > 0 else 0.0
-    if r2 < CROSS_CHANNEL_MIN_R2:
-        return None, "skipped", (
-            "longer than 100 ms, and the other channels do not explain this channel beside the gap"
-        )
-
-    x_gap = np.column_stack([
-        np.ones(end - start + 1),
-        (original[gap][:, donors] - center) / spread,
-    ])
-    estimated = _anchor_to_edges(x_gap @ weights, target, start, end)
-    observed = target[np.isfinite(target)]
-    low = float(observed.min())
-    high = float(observed.max())
-    pad = 0.25 * (high - low)
-    if not np.all(np.isfinite(estimated)) or np.any(estimated < low - pad) or np.any(estimated > high + pad):
-        return None, "skipped", (
-            "longer than 100 ms, and the reconstruction left the range of this channel"
-        )
-    return estimated, "cross_channel", (
-        f"longer than 100 ms, filled from {len(donors)} other channels, fit r2 {r2:.2f}"
-    )
+# Step 3. Fill short gaps. Leave long gaps and empty channels missing.
 
 
 def impute_recording(eeg, gaps):
-    """Fill gaps in one recording. The original table is not changed.
+    """Fill eligible gaps in one recording. The original table is not changed.
 
-    The holes are read from the NaN runs in this table. A length label is
-    not used. One missing sample, and any hole of at most 50 samples
-    (100 ms), is filled from the recorded samples beside it. A longer hole
-    is filled from other channels when those channels track this one through
-    the hole. If they do not, the hole is still bridged from the samples
-    beside it, including holes longer than 500 ms. A channel with no
-    recorded samples stays missing, and nothing is extended past the first
-    or last recorded sample.
-    Returns the filled copy, a row for every hole, and the fill counts.
+    One missing sample is the straight line between the nearest observed
+    samples. Short gaps (2–50 samples) use PCHIP. Medium gaps (51–250)
+    also use PCHIP, but only as a provisional fill. Longer gaps and a
+    completely missing channel stay NaN. Nothing is extrapolated past the
+    first or last observed sample.
+    Returns the filled copy, a row for every gap, and the fill counts.
     """
-    original = eeg.to_numpy(dtype=float, copy=True)
-    filled_values = original.copy()
-    subject_id, condition = _labels_from_gaps(gaps)
+    filled = eeg.copy()
+    gaps = gaps if gaps is not None else pd.DataFrame()
+    subject_id = gaps["subject_id"].iloc[0] if len(gaps) else ""
+    condition = gaps["condition"].iloc[0] if len(gaps) else ""
     log_rows = []
     n_linear = 0
     n_pchip = 0
-    n_bridge = 0
-    n_bridge_gaps = 0
-    n_cross = 0
-    n_cross_gaps = 0
     n_skipped = 0
+    n_provisional = 0
 
-    for channel_index, channel in enumerate(eeg.columns):
-        missing = np.isnan(original[:, channel_index])
-        if not missing.any():
+    for channel in eeg.columns:
+        channel_gaps = gaps[gaps["channel"] == channel] if len(gaps) else gaps
+        if len(channel_gaps) == 0:
             continue
-        channel_is_empty = not np.isfinite(original[:, channel_index]).any()
-        for start, end in zip(*_true_runs(missing)):
-            start = int(start)
-            end = int(end)
-            length = end - start + 1
-            duration_ms = length * 1000.0 / SAMPLING_RATE_HZ
-            if channel_is_empty:
-                category = "Complete"
-                estimated, action, reason = None, "skipped", "channel has no recorded samples"
-            elif length <= GAP_SHORT_MAX:
-                category = "Single" if length == 1 else "Short"
-                estimated, action, reason = _local_fill(original[:, channel_index], start, end)
-            else:
-                category = "Medium" if length <= GAP_MEDIUM_MAX else "Long"
-                estimated, action, reason = _cross_channel_fill(original, channel_index, start, end)
-                if estimated is None:
-                    bridged, bridge_action, _ = _local_fill(original[:, channel_index], start, end)
-                    if bridged is not None:
-                        estimated, action = bridged, "bridge_pchip" if bridge_action == "pchip" else bridge_action
-                        if length <= GAP_MEDIUM_MAX:
-                            reason = (
-                                "100–500 ms and other channels were not used, "
-                                "so the hole was bridged from the samples beside it"
-                            )
-                        else:
-                            reason = (
-                                "longer than 500 ms and other channels were not used, "
-                                "so the hole was bridged from the samples beside it"
-                            )
 
+        observed = eeg[channel].to_numpy(dtype=float)
+        values = observed.copy()
+        valid_index = np.flatnonzero(~np.isnan(observed))
+        # PCHIP is fit only on observed samples, never on a value just filled.
+        pchip = None
+        if len(valid_index) >= 2:
+            pchip = PchipInterpolator(valid_index, observed[valid_index], extrapolate=False)
+
+        for gap in channel_gaps.itertuples(index=False):
+            start = int(gap.start_sample)
+            end = int(gap.end_sample)
+            category = gap.gap_category
+            positions = np.arange(start, end + 1)
+            positions = positions[np.isnan(observed[positions])]
+            has_both_sides = (
+                len(valid_index) >= 2 and valid_index[0] < start and valid_index[-1] > end
+            )
+            action = "skipped"
             n_filled = 0
-            if estimated is not None:
-                filled_values[start:end + 1, channel_index] = estimated
-                n_filled = length
-                if action == "linear":
-                    n_linear += n_filled
-                elif action == "pchip":
-                    n_pchip += n_filled
-                elif action == "bridge_pchip":
-                    n_bridge += n_filled
-                    n_bridge_gaps += 1
-                elif action == "cross_channel":
-                    n_cross += n_filled
-                    n_cross_gaps += 1
-            else:
-                n_skipped += 1
 
+            if category == "Long":
+                reason = "long gap left missing"
+            elif category == "Complete":
+                reason = "complete channel left missing"
+            elif len(positions) == 0:
+                reason = "gap was not missing in the original signal"
+            elif not has_both_sides:
+                reason = "no observed sample on both sides"
+            elif category == "Single":
+                left = valid_index[valid_index < start][-1]
+                right = valid_index[valid_index > end][0]
+                for index in positions:
+                    weight = (index - left) / (right - left)
+                    values[index] = (1 - weight) * observed[left] + weight * observed[right]
+                n_filled = len(positions)
+                n_linear += n_filled
+                action = "linear"
+                reason = "filled from the nearest observed samples"
+            elif category in ("Short", "Medium"):
+                estimated = np.asarray(pchip(positions), dtype=float)
+                if not np.all(np.isfinite(estimated)):
+                    reason = "interpolation was not finite"
+                else:
+                    values[positions] = estimated
+                    n_filled = len(positions)
+                    n_pchip += n_filled
+                    if category == "Medium":
+                        action = "provisional_pchip"
+                        n_provisional += 1
+                        reason = "provisional PCHIP baseline"
+                    else:
+                        action = "pchip"
+                        reason = "filled with PCHIP"
+            else:
+                reason = "category was not recognized"
+
+            if action == "skipped":
+                n_skipped += 1
             log_rows.append({
                 "subject_id": subject_id,
                 "condition": condition,
                 "channel": channel,
                 "start_sample": start,
                 "end_sample": end,
-                "gap_length_samples": length,
-                "gap_duration_ms": duration_ms,
                 "gap_category": category,
                 "action": action,
                 "n_samples_filled": n_filled,
                 "reason": reason,
             })
 
-    filled = pd.DataFrame(filled_values, columns=eeg.columns, index=eeg.index)
+        filled[channel] = values
+
     summary = {
         "subject_id": subject_id,
         "condition": condition,
-        "n_missing_original": int(np.isnan(original).sum()),
+        "n_missing_original": int(eeg.isna().sum().sum()),
         "n_linear_samples": n_linear,
         "n_pchip_samples": n_pchip,
-        "n_bridge_samples": n_bridge,
-        "n_bridge_gaps": n_bridge_gaps,
-        "n_cross_channel_samples": n_cross,
-        "n_cross_channel_gaps": n_cross_gaps,
         "n_missing_remaining": int(filled.isna().sum().sum()),
         "n_skipped_gaps": n_skipped,
+        "n_provisional_gaps": n_provisional,
     }
     return filled, pd.DataFrame(log_rows), summary
 
 
-def imputation_file_report(dataset, gap_logs):
-    """One row per EEG file: holes filled, holes longer than 500 ms, and status.
-
-    A hole is fixed when a value was written into it. A hole is too big when
-    it is longer than 250 samples (500 ms). Those long holes are still filled
-    when the channel has samples on both sides, and the status says so.
-    A channel that never recorded a sample stays empty.
-    """
-    rows = []
-    for key, recording in _ordered_recordings(dataset):
-        eeg = recording["eeg"]
-        log = gap_logs.get(key, pd.DataFrame())
-        filled_actions = {"linear", "pchip", "bridge_pchip", "cross_channel"}
-        if len(log) == 0:
-            n_holes = n_fixed = n_too_big = n_too_big_filled = n_left = 0
-            channels_filled = []
-            channels_empty = [
-                channel for channel in eeg.columns if eeg[channel].isna().all()
-            ]
-        else:
-            filled_mask = log["action"].isin(filled_actions)
-            # A whole empty channel is not a dropout. Too big means longer than 500 ms.
-            too_big_mask = (log["gap_category"] != "Complete") & (
-                log["gap_length_samples"] > GAP_MEDIUM_MAX
-            )
-            fixed = log[filled_mask]
-            too_big = log[too_big_mask]
-            n_holes = int((log["gap_category"] != "Complete").sum())
-            n_fixed = len(fixed)
-            n_too_big = len(too_big)
-            n_too_big_filled = int(too_big["action"].isin(filled_actions).sum())
-            n_left = int(((log["action"] == "skipped") & (log["gap_category"] != "Complete")).sum())
-            channels_filled = sorted(
-                fixed["channel"].unique(), key=lambda name: int(name[2:])
-            )
-            channels_empty = sorted(
-                log.loc[log["gap_category"] == "Complete", "channel"].unique(),
-                key=lambda name: int(name[2:]),
-            )
-        if n_holes == 0 and channels_empty:
-            status = "empty channels only"
-        elif n_holes == 0:
-            status = "no holes"
-        elif n_left:
-            status = "partial, some holes remain"
-        elif channels_empty:
-            status = "filled, empty channels remain"
-        else:
-            status = "filled"
-        rows.append({
-            "file": recording["source_file"],
-            "recording": key,
-            "status": status,
-            "channels_with_signal": eeg.shape[1] - len(channels_empty),
-            "channels_filled": ", ".join(channels_filled) if channels_filled else "None",
-            "channels_left_empty": ", ".join(channels_empty) if channels_empty else "None",
-            "n_holes": n_holes,
-            "n_holes_fixed": n_fixed,
-            "n_holes_too_big": n_too_big,
-            "n_too_big_filled": n_too_big_filled,
-            "n_holes_left": n_left,
-        })
-    return pd.DataFrame(rows)
-
-
 def plot_imputation_example(original, imputed, gap_log):
-    """Show one local short-gap fill and one fill taken from other channels.
+    """Show one filled short gap and one provisional medium gap.
 
-    A smooth line only shows what the reconstruction did. It does not show
+    A smooth line only shows what the interpolant did. It does not show
     that the missing EEG was recovered.
     """
     short_rows = gap_log[gap_log["action"] == "pchip"]
-    longer_rows = gap_log[gap_log["action"] == "cross_channel"]
-    if short_rows.empty or longer_rows.empty:
-        raise ValueError("The gap log needs one local PCHIP gap and one cross-channel gap.")
+    medium_rows = gap_log[gap_log["action"] == "provisional_pchip"]
+    if short_rows.empty or medium_rows.empty:
+        raise ValueError("The gap log needs one filled short gap and one provisional medium gap.")
 
-    def _stands_alone(row):
-        others = gap_log[
-            (gap_log["channel"] == row["channel"])
-            & (gap_log["start_sample"] != row["start_sample"])
-        ]
-        margin = 80
-        start = int(row["start_sample"])
-        end = int(row["end_sample"])
-        nearby = others[
-            (others["end_sample"] >= start - margin) & (others["start_sample"] <= end + margin)
-        ]
-        return nearby.empty
-
-    alone = short_rows[short_rows.apply(_stands_alone, axis=1)]
-    short_pool = alone if not alone.empty else short_rows
     shared_channels = sorted(
-        set(short_pool["channel"]) & set(longer_rows["channel"]),
+        set(short_rows["channel"]) & set(medium_rows["channel"]),
         key=lambda name: int(name[2:]),
     )
     if shared_channels:
         channel = shared_channels[0]
-        short_gap = short_pool[short_pool["channel"] == channel].iloc[0]
-        medium_gap = longer_rows[longer_rows["channel"] == channel].iloc[0]
+        short_gap = short_rows[short_rows["channel"] == channel].iloc[0]
+        medium_gap = medium_rows[medium_rows["channel"] == channel].iloc[0]
     else:
-        short_gap = short_pool.iloc[0]
-        medium_gap = longer_rows.iloc[0]
+        short_gap = short_rows.iloc[0]
+        medium_gap = medium_rows.iloc[0]
 
     fig, axes = plt.subplots(2, 1, figsize=(10, 6))
     for axis, gap, title in (
-        (axes[0], short_gap, "Short gap, local PCHIP"),
-        (axes[1], medium_gap, "Longer gap, other channels"),
+        (axes[0], short_gap, "Short gap, PCHIP"),
+        (axes[1], medium_gap, "Medium gap, provisional PCHIP"),
     ):
         channel = gap["channel"]
         start = int(gap["start_sample"])
         end = int(gap["end_sample"])
-        margin = max(80, end - start + 1)
-        left = max(0, start - margin)
-        right = min(len(original) - 1, end + margin)
+        context = max(80, end - start + 1)
+        left = max(0, start - context)
+        right = min(len(original) - 1, end + context)
         samples = np.arange(left, right + 1)
-        original_window = original[channel].iloc[left:right + 1].to_numpy(dtype=float)
-        imputed_window = imputed[channel].iloc[left:right + 1].to_numpy(dtype=float)
-        axis.plot(samples, original_window, color="black", linewidth=1, label="Original")
-        drew_fill = False
-        for fill_start, fill_end in zip(*_true_runs(~np.isfinite(original_window))):
-            axis.plot(
-                samples[fill_start:fill_end + 1],
-                imputed_window[fill_start:fill_end + 1],
-                color="#E45756",
-                linewidth=1.5,
-                label="Reconstructed" if not drew_fill else None,
-            )
-            drew_fill = True
+        axis.plot(samples, original[channel].iloc[left:right + 1], color="black", linewidth=1, label="Original")
+        axis.plot(
+            np.arange(start, end + 1),
+            imputed[channel].iloc[start:end + 1],
+            color="#E45756",
+            linewidth=1.5,
+            label="Reconstructed",
+        )
         axis.axvspan(start, end, color="#E45756", alpha=0.15, label="Filled samples")
         axis.set_title(f"{gap['subject_id']} {gap['condition']}, {channel}: {title}")
         axis.set_xlabel("Sample")
         axis.set_ylabel("EEG")
-        axis.set_ylim(-500, 500)
         axis.legend(loc="upper right")
 
     fig.tight_layout()
@@ -668,7 +423,7 @@ def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
     shorter than the filter padding is left as it is and counted.
     The filter attenuates frequencies outside 1–40 Hz. It does not delete samples.
     """
-    sos = butter(4, [1, 60], btype="bandpass", fs=sampling_rate_hz, output="sos")
+    sos = butter(4, [1, 40], btype="bandpass", fs=sampling_rate_hz, output="sos")
     # Same pad length sosfiltfilt uses. A shorter run cannot be filtered without inventing edges.
     n_sections = sos.shape[0]
     pad_length = 3 * (
@@ -795,9 +550,9 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
     for epoch in epochs:
         for channel in epoch["data"].columns:
             values = epoch["data"][channel].to_numpy(dtype=float)
-            if not np.isfinite(values).all(): #Integrity Check - if the values are not finite, skip the epoch
+            if not np.isfinite(values).all():
                 continue
-            frequencies, power = welch(values, fs=sampling_rate_hz, nperseg=nperseg) #Welch power spectrum estimation   
+            frequencies, power = welch(values, fs=sampling_rate_hz, nperseg=nperseg)
             in_range = (frequencies >= 1) & (frequencies <= 40)
             for frequency, value in zip(frequencies[in_range], power[in_range]):
                 spectrum_rows.append({
@@ -828,10 +583,6 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
                 })
     return pd.DataFrame(band_rows), pd.DataFrame(spectrum_rows)
 
-#----------------------------------------------------------------------------------------------------
-#----------------------------------------------------------------------------------------------------
-#----------------------------------------------------------------------------------------------------
-#----------------------------------------------------------------------------------------------------
 
 def spectral_exponent(spectra):
     """Slope of the epoch-averaged spectrum, fit with specparam.

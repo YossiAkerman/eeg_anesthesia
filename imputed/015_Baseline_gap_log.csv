@@ -1,3 +1,0 @@
-subject_id,condition,channel,start_sample,end_sample,gap_length_samples,gap_duration_ms,gap_category,action,n_samples_filled,reason
-015,Baseline,Ch17,0,15000,15001,30002.0,Complete,skipped,0,channel has no recorded samples
-015,Baseline,Ch18,0,15000,15001,30002.0,Complete,skipped,0,channel has no recorded samples
