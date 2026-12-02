@@ -39,10 +39,10 @@ def _recording(subject_id, condition, frame, name):
     }
 
 
-def test_bandpass_is_1_to_60_hz():
-    expected = butter(4, [1, 60], btype="bandpass", fs=500, output="sos")
+def test_bandpass_is_1_to_40_hz():
+    expected = butter(4, [1, 40], btype="bandpass", fs=500, output="sos")
     assert np.allclose(eeg.bandpass_sos(), expected)
-    assert not np.allclose(eeg.bandpass_sos(), butter(4, [1, 40], btype="bandpass", fs=500, output="sos"))
+    assert not np.allclose(eeg.bandpass_sos(), butter(4, [1, 60], btype="bandpass", fs=500, output="sos"))
 
 
 def test_short_run_is_not_filtered_and_cannot_enter_an_epoch():
@@ -102,15 +102,14 @@ def test_filled_samples_do_not_enter_primary_epochs():
 
 
 def test_metrics_skip_nan_epochs_and_band_powers_sum():
-    frequencies = np.arange(0, 60.5, 0.5)
+    frequencies = np.arange(0, 40.5, 0.5)
     areas, total = eeg._band_powers_from_psd(frequencies, np.ones_like(frequencies))
-    assert abs(total - 59) < 1e-8
+    assert abs(total - 39) < 1e-8
     assert abs(areas["Delta"] - 3) < 1e-8
     assert abs(areas["Theta"] - 4) < 1e-8
     assert abs(areas["Alpha"] - 5) < 1e-8
     assert abs(areas["Beta"] - 17) < 1e-8
     assert abs(areas["Gamma"] - 10) < 1e-8
-    assert abs(areas["HighGamma"] - 20) < 1e-8
 
     epoch = {
         "subject_id": "014",
@@ -121,7 +120,7 @@ def test_metrics_skip_nan_epochs_and_band_powers_sum():
     }
     bands, _ = eeg.welch_band_power([epoch])
     assert abs(bands["relative_power"].sum() - 1) < 1e-8
-    assert abs(bands["absolute_power"].sum() - bands["total_power_1_60"].iloc[0]) < 1e-6
+    assert abs(bands["absolute_power"].sum() - bands["total_power_1_40"].iloc[0]) < 1e-6
 
     broken = dict(epoch, signal=np.array([np.nan] * 5000))
     empty_bands, empty_spectra = eeg.welch_band_power([broken])
@@ -257,9 +256,9 @@ def test_spectral_exponent_keeps_failed_or_narrow_ranges():
     }
     _, spectra = eeg.welch_band_power([epoch, dict(epoch, start_sample=5000)])
     fits, _ = eeg.spectral_exponent(spectra)
-    assert set(fits["frequency_range"]) >= {"1-60 Hz", "1-40 Hz", "2-35 Hz"}
+    assert set(fits["frequency_range"]) >= {"1-40 Hz", "2-35 Hz"}
     assert fits["n_epochs"].eq(2).all()
-    assert len(fits) == 5
+    assert len(fits) == 4
 
 
 def test_csv_bytes_stay_unchanged(tmp_path):
