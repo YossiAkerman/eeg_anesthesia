@@ -8,6 +8,8 @@ import pandas as pd
 from scipy.interpolate import PchipInterpolator
 from scipy.signal import butter, sosfiltfilt, welch
 
+import plot_style
+
 # region PROJECT SETTINGS
 # EEG sampling frequency: 500 samples per second, so one sample is 2 ms.
 SAMPLING_RATE_HZ = 500
@@ -245,8 +247,9 @@ def plot_missing_percentages(dataset):
     table = missing_percent_by_channel(dataset)
     values = table.to_numpy(dtype=float)
 
-    fig, ax = plt.subplots(figsize=(12, 4.8))
-    image = ax.imshow(values, aspect="auto", vmin=0, vmax=100, cmap="YlOrRd")
+    plot_style.apply()
+    fig, ax = plt.subplots(figsize=plot_style.SIZE["missing"])
+    image = ax.imshow(values, aspect="auto", vmin=0, vmax=100, cmap=plot_style.missing_cmap())
     ax.set_xticks(np.arange(table.shape[1]))
     ax.set_xticklabels(table.columns, rotation=45, ha="right")
     ax.set_yticks(np.arange(table.shape[0]))
@@ -254,7 +257,10 @@ def plot_missing_percentages(dataset):
     ax.set_xlabel("EEG channel")
     ax.set_ylabel("Recording")
     ax.set_title("Missing EEG values by recording and channel (%)")
-    fig.colorbar(image, ax=ax).set_label("Missing values (%)")
+    colorbar = fig.colorbar(image, ax=ax)
+    colorbar.set_label("Missing values (%)", color=plot_style.INK)
+    colorbar.outline.set_linewidth(0.4)
+    colorbar.ax.tick_params(labelsize=plot_style.TICK_SIZE, length=2)
 
     for row_index in range(values.shape[0]):
         for column_index in range(values.shape[1]):
@@ -271,12 +277,11 @@ def plot_missing_percentages(dataset):
                 label,
                 ha="center",
                 va="center",
-                fontsize=7,
-                color="white" if value >= 50 else "black",
+                fontsize=plot_style.ANNOTATION_SIZE,
+                color=plot_style.text_color_for_value(value),
             )
 
-    fig.tight_layout()
-    return fig
+    return plot_style.finish(fig, grid=None)
 
 
 # endregion
@@ -381,18 +386,27 @@ def classify_missing_gaps(dataset):
         f"{row.subject_id} {row.condition}" for row in gap_summary.itertuples(index=False)
     ]
     categories = ["Single", "Short", "Medium", "Long"]
-    colors = ["#4C78A8", "#F58518", "#54A24B", "#E45756"]
-    fig, ax = plt.subplots(figsize=(9, 4.8))
+    plot_style.apply()
+    fig, ax = plt.subplots(figsize=plot_style.SIZE["gaps"])
     bottom = np.zeros(len(gap_summary))
-    for category, color in zip(categories, colors):
+    for category in categories:
         counts = gap_summary[f"n_{category.lower()}"].to_numpy()
-        ax.bar(labels, counts, bottom=bottom, color=color, label=category, width=0.7)
+        ax.bar(
+            labels,
+            counts,
+            bottom=bottom,
+            color=plot_style.GAP_CATEGORY_COLORS[category],
+            edgecolor=plot_style.WHITE,
+            linewidth=0.4,
+            label=category,
+            width=plot_style.BAR_WIDTH,
+        )
         bottom = bottom + counts
     ax.set_xlabel("Recording")
     ax.set_ylabel("Number of gaps")
     ax.set_title("Missing EEG gaps by category")
     ax.legend(title="Gap category")
-    fig.tight_layout()
+    plot_style.finish(fig)
 
     return gap_summary, gap_details, fig
 
@@ -564,7 +578,8 @@ def plot_imputation_example(original, imputed, gap_log):
         short_gap = short_rows.iloc[0]
         medium_gap = medium_rows.iloc[0]
 
-    fig, axes = plt.subplots(2, 1, figsize=(10, 6))
+    plot_style.apply()
+    fig, axes = plt.subplots(2, 1, figsize=plot_style.SIZE["imputation"])
     for axis, gap, title in (
         (axes[0], short_gap, "Short gap, PCHIP"),
         (axes[1], medium_gap, "Medium gap, provisional PCHIP"),
@@ -580,40 +595,39 @@ def plot_imputation_example(original, imputed, gap_log):
         axis.plot(
             samples,
             original[channel].iloc[left:right + 1],
-            color="black",
-            linewidth=1,
+            color=plot_style.INK,
+            linewidth=plot_style.LINE_WIDTH,
             label="Original",
         )
         axis.plot(
             gap_samples,
             imputed[channel].iloc[start:end + 1],
-            color="#E45756",
-            linewidth=1.5,
+            color=plot_style.IMPUTED,
+            linewidth=plot_style.LINE_WIDTH + 0.25,
             label="Reconstructed",
         )
-        axis.axvspan(start, end, color="#E45756", alpha=0.15, label="Filled samples")
+        axis.axvspan(start, end, color=plot_style.IMPUTED, alpha=0.14, label="Filled samples")
         axis.set_title(f"{gap['subject_id']} {gap['condition']}, {channel}: {title}")
         axis.set_xlabel("Sample")
         axis.set_ylabel("EEG")
         axis.legend(loc="upper right")
 
-    fig.tight_layout()
-    return fig
+    return plot_style.finish(fig, grid=None)
 
 
 # endregion
 
-# region STEP 4 - FILTER EEG SIGNALS (1-40 HZ)
+# region STEP 4 - FILTER EEG SIGNALS (1-60 HZ)
 
-# WHAT: Apply a Butterworth 1-40 Hz band-pass filter to finite EEG segments.
-# WHY: Reduce slow baseline drift and higher-frequency signal components.
+# WHAT: Apply a Butterworth 1-60 Hz band-pass filter to finite EEG segments.
+# WHY: Reduce slow baseline drift and activity above 60 Hz, while keeping 40-60 Hz.
 # INPUT: A recording (usually from Step 3) and sampling frequency.
 # OUTPUT: (new filtered EEG DataFrame, filtering/too-short segment counts).
 # NOTE: A filter attenuates outside-band frequencies; it does not delete samples.
 #       NaN gaps remain NaN, and filtering never crosses an unfilled gap.
 def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
 # Order-4 Butterworth design, stored as stable second-order sections.
-    sos = butter(4, [1, 40], btype="bandpass", fs=sampling_rate_hz, output="sos")
+    sos = butter(4, [1, 60], btype="bandpass", fs=sampling_rate_hz, output="sos")
     # Same pad length sosfiltfilt uses. A shorter run cannot be filtered without inventing edges.
     n_sections = sos.shape[0]
     pad_length = 3 * (
