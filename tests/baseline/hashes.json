@@ -1,0 +1,114 @@
+{
+  "csv": {
+    "014_IFT_filtered.csv": "7667b5a040837295b1391fe2c1004ecf9c7b11478f1a09f7e53ebd5a6c20f09c",
+    "014_baseline_filtered.csv": "880ffd4fa7131808a39926e18daf799299deea597b11488e03ca95403b986898",
+    "014_surgery_filtered_labelled.csv": "bb7eb3bc325ef395ec97f340336b98c541cfaf480410c27a2af95ea80eb69004",
+    "015_IFT_filtered.csv": "eb50a7963391d06c6948876e2f664d664e98c7e5e25871304c002205d0546163",
+    "015_baseline_filtered.csv": "ee259445ab1e2ca89d223e74560848be791119c58d017751901c309d05e8e3be",
+    "015_surgery_filtered_labelled.csv": "e97fd4a1f9d15089b362d645ee77c34d45f6c53bc1adedb7fa9800cbae8f5e1a"
+  },
+  "imputed": {
+    "014_Baseline": "a0c32f55bada0b97f9c9fadaab50aebe92c5b3fa711727ef8726c852db0ada42",
+    "014_IFT": "0c621b95ef19a975a0444987cf1a3d678957e1e1c035965755ec807a3772623c",
+    "014_Cut": "cbc2766fe81bfc712262f1ee3648726b62913f00530be9749031bc8786b28519",
+    "015_Baseline": "949736c475f55ac69b1b7f1988882478e04e2d85d829e6f35b862d10677a9618",
+    "015_IFT": "0b29fcf032c754b7bae0d571141da2438e9d413249aad5eeb3ac69e4058c6d96",
+    "015_Cut": "22799c1d028890199ac13855fa2ee03d5423d2ceeb5c0d81244081f7a4ef1717"
+  },
+  "filtered": {
+    "014_Baseline": "b34f26969f22dae70e8928de4b765b2d86421b4a305807a98599cdd11909cca4",
+    "014_IFT": "6a71d4e50a302c50a3f102652950ee18b7b89063fb18b1fb4899e398967d394a",
+    "014_Cut": "8efc2adebad063fb0f189e128f2781da3e06c2da7e323834839477b320d72bcf",
+    "015_Baseline": "d72b23dc072fb9372084f65dad23275d89f1c51a32c6061c75a847913866d4ad",
+    "015_IFT": "47b9c8144baf2aac9a112d1b8feb2e64e56a57c8d312cd4982b690848642f6a5",
+    "015_Cut": "a0bcc94720f879893c68b0fedfac245c89cdb50425cc7c030d12d7366964f91b"
+  },
+  "imputation_summary": {
+    "014_Baseline": {
+      "subject_id": "014",
+      "condition": "Baseline",
+      "n_missing_original": 30002,
+      "n_linear_samples": 0,
+      "n_pchip_samples": 0,
+      "n_missing_remaining": 30002,
+      "n_skipped_gaps": 2,
+      "n_provisional_gaps": 0
+    },
+    "014_IFT": {
+      "subject_id": "014",
+      "condition": "IFT",
+      "n_missing_original": 31884,
+      "n_linear_samples": 0,
+      "n_pchip_samples": 42,
+      "n_missing_remaining": 31842,
+      "n_skipped_gaps": 2,
+      "n_provisional_gaps": 0
+    },
+    "014_Cut": {
+      "subject_id": "014",
+      "condition": "Cut",
+      "n_missing_original": 316662,
+      "n_linear_samples": 12,
+      "n_pchip_samples": 16648,
+      "n_missing_remaining": 300002,
+      "n_skipped_gaps": 2,
+      "n_provisional_gaps": 92
+    },
+    "015_Baseline": {
+      "subject_id": "015",
+      "condition": "Baseline",
+      "n_missing_original": 30002,
+      "n_linear_samples": 0,
+      "n_pchip_samples": 0,
+      "n_missing_remaining": 30002,
+      "n_skipped_gaps": 2,
+      "n_provisional_gaps": 0
+    },
+    "015_IFT": {
+      "subject_id": "015",
+      "condition": "IFT",
+      "n_missing_original": 152366,
+      "n_linear_samples": 0,
+      "n_pchip_samples": 233,
+      "n_missing_remaining": 152133,
+      "n_skipped_gaps": 3,
+      "n_provisional_gaps": 3
+    },
+    "015_Cut": {
+      "subject_id": "015",
+      "condition": "Cut",
+      "n_missing_original": 472310,
+      "n_linear_samples": 183,
+      "n_pchip_samples": 132114,
+      "n_missing_remaining": 340013,
+      "n_skipped_gaps": 117,
+      "n_provisional_gaps": 712
+    }
+  },
+  "filter_counts": {
+    "014_Baseline": {
+      "n_segments_filtered": 16,
+      "n_segments_too_short": 0
+    },
+    "014_IFT": {
+      "n_segments_filtered": 16,
+      "n_segments_too_short": 0
+    },
+    "014_Cut": {
+      "n_segments_filtered": 16,
+      "n_segments_too_short": 0
+    },
+    "015_Baseline": {
+      "n_segments_filtered": 16,
+      "n_segments_too_short": 0
+    },
+    "015_IFT": {
+      "n_segments_filtered": 15,
+      "n_segments_too_short": 0
+    },
+    "015_Cut": {
+      "n_segments_filtered": 114,
+      "n_segments_too_short": 17
+    }
+  }
+}
