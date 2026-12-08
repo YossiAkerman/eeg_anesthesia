@@ -396,9 +396,7 @@ def classify_missing_gaps(dataset):
 # OUTPUT: (filled EEG copy, decision log, summary counts).
 # RULES: One sample -> linear; 2-250 -> PCHIP; >250 or entire channel -> NaN.
 # CAUTION: Medium-gap PCHIP is provisional; all imputation needs validation.
-# NOTE: The log also keeps each gap's full length, so epoch quality can report
-#       a gap that crosses an epoch edge at its original size.
-def impute_recording(eeg, gaps, sampling_rate_hz=SAMPLING_RATE_HZ):
+def impute_recording(eeg, gaps):
     leave_missing = {
         "Long": "long gap left missing",
         "Complete": "complete channel left missing",
@@ -411,7 +409,6 @@ def impute_recording(eeg, gaps, sampling_rate_hz=SAMPLING_RATE_HZ):
     log_columns = [
         "subject_id", "condition", "channel", "start_sample", "end_sample",
         "gap_category", "action", "n_samples_filled", "reason",
-        "gap_length_samples", "gap_duration_ms",
     ]
 
     filled = eeg.copy()
@@ -448,11 +445,9 @@ def impute_recording(eeg, gaps, sampling_rate_hz=SAMPLING_RATE_HZ):
                 else:
                     reason = "interpolation was not finite"
 
-            length = end - start + 1
-            log_rows.append([
-                subject_id, condition, channel, start, end, category, action, n_filled, reason,
-                length, length * 1000.0 / sampling_rate_hz,
-            ])
+            log_rows.append(
+                [subject_id, condition, channel, start, end, category, action, n_filled, reason]
+            )
         filled[channel] = values
 
     log = pd.DataFrame(log_rows, columns=log_columns)
@@ -541,31 +536,14 @@ def plot_imputation_example(original, imputed, gap_log):
 # OUTPUT: (new filtered EEG DataFrame, filtering/too-short segment counts).
 # NOTE: A filter attenuates outside-band frequencies; it does not delete samples.
 #       NaN gaps remain NaN, and filtering never crosses an unfilled gap.
-def filter_design(sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Order-4 Butterworth 1-60 Hz band-pass and the shortest run it can filter."""
+def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
+    # Order-4 Butterworth design, stored as stable second-order sections.
     sos = butter(4, [1, 60], btype="bandpass", fs=sampling_rate_hz, output="sos")
     # Same pad length sosfiltfilt uses. A shorter run cannot be filtered without inventing edges.
     n_sections = sos.shape[0]
     pad_length = 3 * (
         2 * n_sections + 1 - min(int(np.sum(sos[:, 2] == 0)), int(np.sum(sos[:, 5] == 0)))
     )
-    return sos, pad_length
-
-
-def filterable_mask(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
-    """True where a sample lies in a finite run long enough for bandpass_recording."""
-    _, pad_length = filter_design(sampling_rate_hz)
-    mask = np.zeros(eeg.shape, dtype=bool)
-    for index, channel in enumerate(eeg.columns):
-        values = eeg[channel].to_numpy(dtype=float)
-        for start, end in zip(*true_runs(np.isfinite(values))):
-            if end - start + 1 > pad_length:
-                mask[start:end + 1, index] = True
-    return pd.DataFrame(mask, index=eeg.index, columns=eeg.columns)
-
-
-def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
-    sos, pad_length = filter_design(sampling_rate_hz)
 
     filtered = eeg.copy()
     n_filtered = 0
@@ -596,11 +574,7 @@ def bandpass_recording(eeg, sampling_rate_hz=SAMPLING_RATE_HZ):
 # OUTPUT: A widget box: dropdowns, the plot, and a scroll bar under the plot.
 # NOTE: For viewing only; no data is changed.
 def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMPLING_RATE_HZ):
-    import base64
-    import io
-
     import ipywidgets as widgets
-    from IPython.display import HTML, display
 
     recording = widgets.Dropdown(options=list(imputed_recordings), description="Recording")
     channel = widgets.Dropdown(description="Channel")
@@ -612,7 +586,7 @@ def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMP
         readout_format=".1f",
         layout=widgets.Layout(width="100%"),
     )
-    plot = widgets.Output(layout=widgets.Layout(width="100%"))
+    plot = widgets.Output()
     # While the channel list or scroll range is rebuilt, skip the in-between redraws.
     busy = [False]
 
@@ -627,7 +601,7 @@ def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMP
         time_seconds = np.arange(first, last) / sampling_rate_hz
 
         plot_style.apply()
-        fig, axis = plt.subplots(figsize=(18, 8))
+        fig, axis = plt.subplots(figsize=plot_style.SIZE["signal"])
         axis.plot(
             time_seconds,
             imputed[first:last],
@@ -649,14 +623,7 @@ def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMP
         axis.set_title(f"{key.replace('_', ' ')}, {name}")
         axis.legend(loc="upper right")
         plot_style.finish(fig, grid=None)
-        image = io.BytesIO()
-        fig.savefig(image, format="png", dpi=120, bbox_inches="tight")
-        plt.close(fig)
-        encoded = base64.b64encode(image.getvalue()).decode("ascii")
-        display(HTML(
-            f'<img src="data:image/png;base64,{encoded}" '
-            f'style="width:100%; height:auto; display:block;">'
-        ))
+        plt.show()
 
     def refresh(*_):
         if busy[0]:
@@ -683,27 +650,16 @@ def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMP
     channel.observe(refresh, names="value")
     scroll.observe(refresh, names="value")
     update_controls()
-    return widgets.VBox(
-        [widgets.HBox([recording, channel, window]), plot, scroll],
-        layout=widgets.Layout(width="100%"),
-    )
+    return widgets.VBox([widgets.HBox([recording, channel, window]), plot, scroll])
 
 # endregion
 
 
 # region STEP 5 - SIGNAL ANALYSIS
 # These settings are project choices. Change them here to rerun the metrics.
-# 5-second epochs are the primary analysis; 10-second epochs are a comparison.
+# 5-second epochs keep more of 015 Cut between gaps that are too long to fill.
 EPOCH_SECONDS = 5
-EPOCH_CONFIGS = (5, 10)
-# Experimental project rule kept as one sensitivity scenario. It is not a
-# validated threshold and never makes a reconstructed epoch count as CLEAN.
 MAX_IMPUTED_FRACTION = 0.05
-# Exploratory acceptance scenarios for RECONSTRUCTED epochs, judged on the
-# most reconstructed channel. 0.0 means CLEAN epochs only.
-RECONSTRUCTION_SCENARIOS = (0.0, 0.01, 0.02, 0.05, 0.10)
-QUALITY_CLASSES = ("CLEAN", "RECONSTRUCTED", "EXCLUDED")
-FILL_ACTIONS = ("linear", "pchip", "provisional_pchip")
 WELCH_NPERSEG = 1000
 # A boundary belongs to the higher band. Gamma keeps 40 Hz, which is the filter edge.
 FREQUENCY_BANDS = (
@@ -717,205 +673,19 @@ FANO_Z_THRESHOLD = 2.0
 FANO_BIN_SECONDS = 0.008
 
 
-def gap_fraction(gap_samples, epoch_seconds, sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Share of one epoch taken by a gap, e.g. 250 samples is 0.10 of 5 s at 500 Hz."""
-    return gap_samples / (epoch_seconds * sampling_rate_hz)
-
-
-def _gap_lookup(gap_log, channel, first, last):
-    """Full length and action of the logged gap that covers samples first..last."""
-    if gap_log is None or len(gap_log) == 0:
-        return None
-    rows = gap_log[
-        (gap_log["channel"] == channel)
-        & (gap_log["start_sample"] <= first)
-        & (gap_log["end_sample"] >= last)
-    ]
-    if rows.empty:
-        return None
-    row = rows.iloc[0]
-    return int(row["end_sample"] - row["start_sample"] + 1), row["action"]
-
-
-def exclusion_kind(reason):
-    """Exclusion reason without its sample count, for grouping."""
-    for kind in ("incomplete window", "unresolved missing samples", "filter not applied"):
-        if kind in reason:
-            return kind
-    return reason
-
-
-def _full_gap_length(column_missing, first, last):
-    """Length of the original NaN run through first..last, measured past the epoch edges."""
-    start = first
-    while start > 0 and column_missing[start - 1]:
-        start -= 1
-    end = last
-    while end + 1 < len(column_missing) and column_missing[end + 1]:
-        end += 1
-    return end - start + 1
-
-
-# PURPOSE: Describe the provenance of one candidate epoch and give it a class.
-# METHOD: Reconstructed samples are original.isna() & imputed.notna(). Unresolved
-#   samples are non-finite after filtering. Gaps are the runs of the original NaN
-#   mask inside the epoch. A gap that crosses an epoch edge counts only its
-#   in-epoch samples toward the fractions, and keeps its full length separately.
-# CLASSES: EXCLUDED if the window is incomplete, has an unresolved sample, or
-#   has a sample the filter could not process. Otherwise RECONSTRUCTED if any
-#   sample was reconstructed, else CLEAN. RECONSTRUCTED is a provenance label,
-#   not evidence that the reconstruction is accurate.
-# INPUT: The Step 1, 3 and 4 tables, the Step 3 log, and the first sample.
-# OUTPUT: (summary dict, per-channel table). Inputs are never modified.
-def assess_epoch_quality(
-    original,
-    imputed,
-    filtered,
-    gap_log,
-    start_sample,
-    epoch_seconds=10,
-    sampling_rate_hz=SAMPLING_RATE_HZ,
-    filterable=None,
-):
-    epoch_samples = int(round(epoch_seconds * sampling_rate_hz))
-    first = int(start_sample)
-    stop = min(len(original), first + epoch_samples)
-    kept = [channel for channel in original.columns if original[channel].notna().any()]
-    if filterable is None:
-        filterable = filterable_mask(imputed[kept], sampling_rate_hz)
-
-    observed = original[kept].iloc[first:stop].notna().to_numpy()
-    reconstructed = (
-        original[kept].iloc[first:stop].isna() & imputed[kept].iloc[first:stop].notna()
-    ).to_numpy()
-    unresolved = ~np.isfinite(filtered[kept].iloc[first:stop].to_numpy(dtype=float))
-    unfiltered = ~unresolved & ~filterable[kept].iloc[first:stop].to_numpy()
-
-    channel_rows = []
-    gaps = []
-    for index, channel in enumerate(kept):
-        column_missing = original[channel].isna().to_numpy()
-        n_channel_gaps = 0
-        longest_in_epoch = 0
-        longest_full = 0
-        for run_start, run_end in zip(*true_runs(~observed[:, index])):
-            global_start, global_end = first + int(run_start), first + int(run_end)
-            in_epoch = int(run_end - run_start + 1)
-            found = _gap_lookup(gap_log, channel, global_start, global_end)
-            if found is None:
-                full = _full_gap_length(column_missing, global_start, global_end)
-                action = "unlogged"
-            else:
-                full, action = found
-            gaps.append({
-                "channel": channel,
-                "in_epoch": in_epoch,
-                "full": full,
-                "action": action,
-                "reconstructed": bool(reconstructed[run_start:run_end + 1, index].all()),
-            })
-            n_channel_gaps += 1
-            longest_in_epoch = max(longest_in_epoch, in_epoch)
-            longest_full = max(longest_full, full)
-        n_reconstructed = int(reconstructed[:, index].sum())
-        n_unresolved = int(unresolved[:, index].sum())
-        channel_rows.append({
-            "channel": channel,
-            "start_sample": first,
-            "end_sample": stop - 1,
-            "n_samples": stop - first,
-            "n_original_samples": int(observed[:, index].sum()),
-            "n_reconstructed_samples": n_reconstructed,
-            "n_unresolved_missing_samples": n_unresolved,
-            "reconstructed_fraction": n_reconstructed / epoch_samples,
-            "unresolved_fraction": n_unresolved / epoch_samples,
-            "n_gaps": n_channel_gaps,
-            "longest_gap_in_epoch_samples": longest_in_epoch,
-            "longest_gap_full_samples": longest_full,
-        })
-    per_channel = pd.DataFrame(channel_rows, columns=[
-        "channel", "start_sample", "end_sample", "n_samples", "n_original_samples",
-        "n_reconstructed_samples", "n_unresolved_missing_samples", "reconstructed_fraction",
-        "unresolved_fraction", "n_gaps", "longest_gap_in_epoch_samples", "longest_gap_full_samples",
-    ])
-
-    n_reconstructed = int(reconstructed.sum())
-    n_unresolved = int(unresolved.sum())
-    n_unfiltered = int(unfiltered.sum())
-    n_cells = epoch_samples * len(kept)
-    reconstructed_gaps = [gap for gap in gaps if gap["reconstructed"]]
-    longest_gap = max((gap["full"] for gap in gaps), default=0)
-    longest_reconstructed = max((gap["full"] for gap in reconstructed_gaps), default=0)
-    if per_channel.empty:
-        worst_fraction, worst_channel = 0.0, "None"
-    else:
-        worst = per_channel["reconstructed_fraction"].idxmax()
-        worst_fraction = float(per_channel.loc[worst, "reconstructed_fraction"])
-        worst_channel = per_channel.loc[worst, "channel"] if worst_fraction > 0 else "None"
-
-    if stop - first < epoch_samples:
-        quality_class = "EXCLUDED"
-        reason = f"incomplete window ({stop - first} of {epoch_samples} samples)"
-    elif not kept:
-        quality_class = "EXCLUDED"
-        reason = "no channel has recorded samples"
-    elif n_unresolved:
-        quality_class = "EXCLUDED"
-        reason = f"{n_unresolved} unresolved missing samples"
-    elif n_unfiltered:
-        quality_class = "EXCLUDED"
-        reason = f"filter not applied to {n_unfiltered} samples"
-    elif n_reconstructed:
-        quality_class = "RECONSTRUCTED"
-        reason = "None"
-    else:
-        quality_class = "CLEAN"
-        reason = "None"
-
-    summary = {
-        "epoch_seconds": epoch_seconds,
-        "epoch_samples": epoch_samples,
-        "start_sample": first,
-        "end_sample": stop - 1,
-        "n_channels": len(kept),
-        "channels_used": ", ".join(kept),
-        "channels_excluded": ", ".join(c for c in original.columns if c not in kept) or "None",
-        "n_original_samples": int(observed.sum()),
-        "n_reconstructed_samples": n_reconstructed,
-        "reconstructed_fraction": n_reconstructed / n_cells if n_cells else 0.0,
-        "max_channel_reconstructed_fraction": worst_fraction,
-        "worst_channel": worst_channel,
-        "n_unresolved_missing_samples": n_unresolved,
-        "n_unfiltered_samples": n_unfiltered,
-        "n_gaps": len(gaps),
-        "n_reconstructed_gaps": len(reconstructed_gaps),
-        "longest_gap_samples": longest_gap,
-        "longest_gap_ms": longest_gap * 1000.0 / sampling_rate_hz,
-        "longest_reconstructed_gap_samples": longest_reconstructed,
-        "longest_reconstructed_gap_ms": longest_reconstructed * 1000.0 / sampling_rate_hz,
-        "reconstruction_methods": ", ".join(sorted(
-            {gap["action"] for gap in reconstructed_gaps if gap["action"] in FILL_ACTIONS}
-        )) or "None",
-        "quality_class": quality_class,
-        "primary_eligible": quality_class == "CLEAN",
-        "secondary_eligible": quality_class == "RECONSTRUCTED",
-        "exclusion_reason": reason,
-    }
-    return summary, per_channel
-
-
-# PURPOSE: Cut a recording into candidate epochs and sort them by quality.
-# METHOD: A fixed grid of non-overlapping windows from sample 0. Every window,
-#   including the final partial one, is assessed with assess_epoch_quality.
-#   Windows never join samples across a gap.
-# INPUT: The original recording, the Step 3 copy, the Step 4 copy, labels, and
-#   the Step 3 log.
-# OUTPUT: (report row, primary CLEAN epochs, secondary RECONSTRUCTED epochs,
-#   quality table for every window, per-channel quality table). Each epoch keeps
-#   subject_id, condition, start_sample and data (filtered samples of the kept
-#   channels), plus its quality labels.
-# LIMITATIONS: READY means every complete window is CLEAN, PARTIAL that some are,
-#   NOT READY that none are. 5% (MAX_IMPUTED_FRACTION) is not used here.
+# PURPOSE: Decide which 5-second pieces of a recording can enter the metrics.
+# METHOD: Drop channels that are missing for the whole file. Cut non-overlapping
+#   5-second epochs only inside stretches where every remaining channel is finite.
+#   Stretches are not joined across a NaN gap. A channel may contain at most 5%
+#   imputed samples in that epoch. Imputed means NaN in the original file and
+#   finite after Step 3.
+# INPUT: The original recording, the Step 3 copy, the Step 4 copy, and labels.
+# OUTPUT: A report row and a list of accepted epochs. Each epoch is a table of
+#   filtered samples for the kept channels.
+# PARAMETERS: epoch_seconds=5 and max_imputed_fraction=0.05.
+# LIMITATIONS: A stretch shorter than 5 seconds cannot make an epoch, including
+#   the short unfiltered runs in 015 Cut. READY means every full block passed.
+#   PARTIAL means at least one block was dropped. NOT READY means none passed.
 def prepare_recording(
     original,
     imputed,
@@ -924,54 +694,12 @@ def prepare_recording(
     condition,
     sampling_rate_hz=SAMPLING_RATE_HZ,
     epoch_seconds=EPOCH_SECONDS,
-    gap_log=None,
+    max_imputed_fraction=MAX_IMPUTED_FRACTION,
 ):
     n_samples = len(original)
-    epoch_length = int(round(epoch_seconds * sampling_rate_hz))
+    epoch_length = int(epoch_seconds * sampling_rate_hz)
     kept = [channel for channel in original.columns if original[channel].notna().any()]
     excluded = [channel for channel in original.columns if channel not in kept]
-    filterable = filterable_mask(imputed[kept], sampling_rate_hz)
-
-    quality_rows = []
-    channel_frames = []
-    primary = []
-    secondary = []
-    for first in range(0, n_samples, epoch_length):
-        summary, per_channel = assess_epoch_quality(
-            original, imputed, filtered, gap_log, first,
-            epoch_seconds=epoch_seconds, sampling_rate_hz=sampling_rate_hz, filterable=filterable,
-        )
-        labels = {"subject_id": subject_id, "condition": condition}
-        quality_rows.append({**labels, **summary})
-        channel_frames.append(per_channel.assign(
-            subject_id=subject_id, condition=condition, epoch_seconds=epoch_seconds,
-            quality_class=summary["quality_class"],
-        ))
-        if summary["quality_class"] == "EXCLUDED":
-            continue
-        epoch = {
-            **labels,
-            "start_sample": first,
-            "data": filtered.iloc[first:first + epoch_length][kept].reset_index(drop=True),
-            "quality_class": summary["quality_class"],
-            "epoch_seconds": epoch_seconds,
-            "reconstructed_fraction": summary["reconstructed_fraction"],
-            "max_channel_reconstructed_fraction": summary["max_channel_reconstructed_fraction"],
-            "longest_gap_samples": summary["longest_gap_samples"],
-            "longest_reconstructed_gap_samples": summary["longest_reconstructed_gap_samples"],
-        }
-        (primary if summary["quality_class"] == "CLEAN" else secondary).append(epoch)
-
-    quality = pd.DataFrame(quality_rows)
-    channel_quality = pd.concat(channel_frames, ignore_index=True) if channel_frames else pd.DataFrame()
-    complete = quality[quality["end_sample"] - quality["start_sample"] + 1 == epoch_length]
-    excluded_rows = quality[quality["quality_class"] == "EXCLUDED"]
-    reasons = []
-    if len(secondary):
-        reasons.append(f"{len(secondary)} epochs contain reconstructed samples (secondary only)")
-    for reason, count in excluded_rows["exclusion_reason"].map(exclusion_kind).value_counts().items():
-        reasons.append(f"{count} excluded: {reason}")
-
     n_cells = original.size
     report = {
         "subject_id": subject_id,
@@ -982,107 +710,64 @@ def prepare_recording(
         "original_missing_percent": 100 * original.isna().sum().sum() / n_cells,
         "imputed_percent": 100 * (original.isna() & imputed.notna()).sum().sum() / n_cells,
         "remaining_missing_percent": 100 * filtered.isna().sum().sum() / filtered.size,
-        "epoch_seconds": epoch_seconds,
-        "n_candidate_windows": len(quality),
-        "n_clean": len(primary),
-        "n_reconstructed": len(secondary),
-        "n_excluded": len(excluded_rows),
-        "clean_seconds": len(primary) * epoch_seconds,
-        "reconstructed_seconds": len(secondary) * epoch_seconds,
-        "n_usable_epochs": len(primary),
-        "n_excluded_epochs": len(excluded_rows),
-        "exclusion_reason": "; ".join(reasons) if reasons else "None",
+        "n_usable_epochs": 0,
+        "n_excluded_epochs": 0,
+        "exclusion_reason": "None",
         "status": "NOT READY",
     }
-    if not kept:
+    if not kept or epoch_length < 1:
         report["exclusion_reason"] = "No channel has any recorded samples"
-    elif len(primary) and len(primary) == len(complete):
-        report["status"] = "READY"
-    elif len(primary):
-        report["status"] = "PARTIAL"
-    else:
-        report["exclusion_reason"] = "No CLEAN epoch; " + report["exclusion_reason"]
-    return report, primary, secondary, quality, channel_quality
+        report["n_excluded_epochs"] = n_samples // epoch_length if epoch_length else 0
+        return report, []
 
+    imputed_flags = {
+        channel: (original[channel].isna() & imputed[channel].notna()).to_numpy()
+        for channel in kept
+    }
+    joint = np.isfinite(filtered[kept].to_numpy(dtype=float)).all(axis=1)
+    run_starts, run_ends = true_runs(joint)
 
-def matched_channels(reports):
-    """Per subject, the channels used in every condition, in channel order."""
-    matched = {}
-    for subject_id, rows in pd.DataFrame(reports).groupby("subject_id"):
-        sets = [set(text.split(", ")) for text in rows["channels_used"] if text]
-        shared = set.intersection(*sets) if sets else set()
-        matched[subject_id] = sorted(shared, key=channel_number)
-    return matched
-
-
-def restrict_channels(epochs, channels):
-    """Copies of the epochs that keep only the given channels, in that order."""
-    restricted = []
-    for epoch in epochs:
-        wanted = channels[epoch["subject_id"]] if isinstance(channels, dict) else channels
-        keep = [channel for channel in wanted if channel in epoch["data"].columns]
-        restricted.append({**epoch, "data": epoch["data"][keep].copy()})
-    return restricted
-
-
-def scenario_epochs(primary, secondary, max_fraction):
-    """CLEAN epochs plus RECONSTRUCTED epochs whose worst channel is at or under max_fraction."""
-    accepted = [
-        epoch for epoch in secondary
-        if epoch["max_channel_reconstructed_fraction"] <= max_fraction + 1e-12
-    ]
-    return list(primary) + accepted
-
-
-def scenario_label(max_fraction):
-    if max_fraction == 0:
-        return "0% (CLEAN only)"
-    label = f"{max_fraction:.0%}"
-    return label + " (experimental project rule)" if max_fraction == MAX_IMPUTED_FRACTION else label
-
-
-# PURPOSE: Count what each exploratory acceptance scenario would admit.
-# INPUT: The quality tables of every recording and epoch length, concatenated.
-# OUTPUT: One row per subject, condition, epoch length and scenario. EXCLUDED
-#   windows are never eligible, whatever the threshold.
-def scenario_summary(quality, thresholds=RECONSTRUCTION_SCENARIOS):
-    rows = []
-    groups = quality.groupby(["subject_id", "condition", "epoch_seconds"], sort=False)
-    for (subject_id, condition, epoch_seconds), windows in groups:
-        for threshold in thresholds:
-            eligible = windows[
-                (windows["quality_class"] == "CLEAN")
-                | (
-                    (windows["quality_class"] == "RECONSTRUCTED")
-                    & (windows["max_channel_reconstructed_fraction"] <= threshold + 1e-12)
-                )
+    epochs = []
+    n_short_runs = 0
+    n_failed_epochs = 0
+    for start, end in zip(run_starts, run_ends):
+        if end - start + 1 < epoch_length:
+            n_short_runs += 1
+            continue
+        n_blocks = (end - start + 1) // epoch_length
+        for block in range(n_blocks):
+            first = start + block * epoch_length
+            last = first + epoch_length
+            too_imputed = [
+                channel
+                for channel in kept
+                if imputed_flags[channel][first:last].mean() > max_imputed_fraction
             ]
-            reconstructed = eligible[eligible["quality_class"] == "RECONSTRUCTED"]
-            rows.append({
+            if too_imputed:
+                n_failed_epochs += 1
+                continue
+            epochs.append({
                 "subject_id": subject_id,
                 "condition": condition,
-                "epoch_seconds": epoch_seconds,
-                "max_reconstructed_fraction": threshold,
-                "scenario": scenario_label(threshold),
-                "n_eligible": len(eligible),
-                "n_clean": int((eligible["quality_class"] == "CLEAN").sum()),
-                "n_reconstructed": len(reconstructed),
-                "n_excluded_never_eligible": int((windows["quality_class"] == "EXCLUDED").sum()),
-                "retained_seconds": len(eligible) * epoch_seconds,
-                "mean_reconstructed_fraction": eligible["reconstructed_fraction"].mean() if len(eligible) else np.nan,
-                "median_reconstructed_fraction": eligible["reconstructed_fraction"].median() if len(eligible) else np.nan,
-                "max_channel_reconstructed_fraction": eligible["max_channel_reconstructed_fraction"].max() if len(eligible) else np.nan,
-                "longest_reconstructed_gap_ms": reconstructed["longest_reconstructed_gap_ms"].max() if len(reconstructed) else 0.0,
+                "start_sample": int(first),
+                "data": filtered.iloc[first:last][kept].reset_index(drop=True),
             })
-    return pd.DataFrame(rows)
 
-
-def epoch_labels(epoch):
-    """Provenance columns copied into every metric row."""
-    return {
-        "quality_class": epoch.get("quality_class", "UNASSESSED"),
-        "epoch_seconds": epoch.get("epoch_seconds", np.nan),
-    }
+    reasons = []
+    if n_failed_epochs:
+        reasons.append(
+            f"{n_failed_epochs} epochs had more than {max_imputed_fraction:.0%} imputed samples in a channel"
+        )
+    if n_short_runs:
+        reasons.append(f"{n_short_runs} finite stretches were shorter than {epoch_seconds:g} seconds")
+    report["n_usable_epochs"] = len(epochs)
+    report["n_excluded_epochs"] = n_failed_epochs + n_short_runs
+    report["exclusion_reason"] = "; ".join(reasons) if reasons else "None"
+    if epochs and report["n_excluded_epochs"] == 0:
+        report["status"] = "READY"
+    elif epochs:
+        report["status"] = "PARTIAL"
+    return report, epochs
 
 
 # PURPOSE: Measure how much signal power sits in each EEG frequency band.
@@ -1114,7 +799,6 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
                     "channel": channel,
                     "frequency": float(frequency),
                     "power": float(value),
-                    **epoch_labels(epoch),
                 })
             absolute = {}
             for name, low, high in FREQUENCY_BANDS:
@@ -1131,20 +815,8 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
                     "band": name,
                     "absolute_power": value,
                     "relative_power": value / total if total > 0 else np.nan,
-                    **epoch_labels(epoch),
                 })
-    band_columns = [
-        "subject_id", "condition", "start_sample", "channel", "band",
-        "absolute_power", "relative_power", "quality_class", "epoch_seconds",
-    ]
-    spectrum_columns = [
-        "subject_id", "condition", "start_sample", "channel", "frequency", "power",
-        "quality_class", "epoch_seconds",
-    ]
-    return (
-        pd.DataFrame(band_rows, columns=band_columns),
-        pd.DataFrame(spectrum_rows, columns=spectrum_columns),
-    )
+    return pd.DataFrame(band_rows), pd.DataFrame(spectrum_rows)
 
 
 # PURPOSE: Estimate how steeply power falls as frequency rises.
@@ -1157,30 +829,31 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
 #   plus the 1-40 Hz aperiodic curve used for the log-log figure.
 # PARAMETERS: specparam aperiodic_mode="fixed". Peak limits are only there so
 #   the aperiodic fit is not pulled toward a narrow peak.
-# LIMITATIONS: This is not a consciousness measure. The 1 Hz filter edge can
-#   bend the low end of the fit. 20 Hz is included in both split ranges.
-#   Spectra with different quality_class or epoch_seconds are fit separately,
-#   so CLEAN and RECONSTRUCTED epochs are never pooled.
+# LIMITATIONS: This is not a consciousness measure. The 1 Hz and 40 Hz filter
+#   edges can bend the fit. 20 Hz is included in both split ranges.
 def spectral_exponent(spectra):
     from specparam import SpectralModel
 
-    labels = [name for name in ("quality_class", "epoch_seconds") if name in spectra.columns]
-    keys = ["subject_id", "condition", *labels, "channel"]
-    empty_fit = pd.DataFrame(columns=[*keys, "frequency_range", "exponent", "r_squared"])
-    empty_curve = pd.DataFrame(columns=[*keys, "frequency", "mean_power", "aperiodic_power"])
+    empty_fit = pd.DataFrame(columns=[
+        "subject_id", "condition", "channel", "frequency_range", "exponent", "r_squared",
+    ])
+    empty_curve = pd.DataFrame(columns=[
+        "subject_id", "condition", "channel", "frequency", "mean_power", "aperiodic_power",
+    ])
     if spectra.empty:
         return empty_fit, empty_curve
 
     averaged = (
-        spectra.groupby([*keys, "frequency"], as_index=False, dropna=False)["power"]
+        spectra.groupby(["subject_id", "condition", "channel", "frequency"], as_index=False)["power"]
         .mean()
         .rename(columns={"power": "mean_power"})
     )
     fit_rows = []
     curve_rows = []
     ranges = (("1-40 Hz", 1, 40), ("1-20 Hz", 1, 20), ("20-40 Hz", 20, 40))
-    for group, channel_spectrum in averaged.groupby(keys, dropna=False):
-        identity = dict(zip(keys, group))
+    for (subject_id, condition, channel), channel_spectrum in averaged.groupby(
+        ["subject_id", "condition", "channel"]
+    ):
         frequencies = channel_spectrum["frequency"].to_numpy(dtype=float)
         power = channel_spectrum["mean_power"].to_numpy(dtype=float)
         for label, low, high in ranges:
@@ -1205,7 +878,9 @@ def spectral_exponent(spectra):
                 except Exception:
                     exponent = np.nan
             fit_rows.append({
-                **identity,
+                "subject_id": subject_id,
+                "condition": condition,
+                "channel": channel,
                 "frequency_range": label,
                 "exponent": exponent,
                 "r_squared": r_squared,
@@ -1214,15 +889,14 @@ def spectral_exponent(spectra):
                 fitted = 10 ** (offset - exponent * np.log10(frequencies[selected]))
                 for frequency, observed, predicted in zip(frequencies[selected], power[selected], fitted):
                     curve_rows.append({
-                        **identity,
+                        "subject_id": subject_id,
+                        "condition": condition,
+                        "channel": channel,
                         "frequency": float(frequency),
                         "mean_power": float(observed),
                         "aperiodic_power": float(predicted),
                     })
-    return (
-        pd.DataFrame(fit_rows, columns=empty_fit.columns),
-        pd.DataFrame(curve_rows, columns=empty_curve.columns),
-    )
+    return pd.DataFrame(fit_rows), pd.DataFrame(curve_rows)
 
 
 # PURPOSE: Measure how regular or varied a channel is inside one epoch.
@@ -1251,11 +925,8 @@ def lempel_ziv_complexity(epochs):
                 "start_sample": epoch["start_sample"],
                 "channel": channel,
                 "lzc": float(lziv_complexity(binary, normalize=True)),
-                **epoch_labels(epoch),
             })
-    return pd.DataFrame(rows, columns=[
-        "subject_id", "condition", "start_sample", "channel", "lzc", "quality_class", "epoch_seconds",
-    ])
+    return pd.DataFrame(rows)
 
 
 # PURPOSE: Describe how evenly large excursions are spread across an epoch.
@@ -1270,8 +941,6 @@ def lempel_ziv_complexity(epochs):
 # LIMITATIONS: The absolute-value rule is this project's choice. It follows the
 #   idea of counting events in Maschke et al. (2024), and it is not the
 #   variance of the raw EEG. The result is NaN when an epoch has no events.
-#   An epoch with any non-finite channel is rejected, not computed on fewer
-#   channels, so every value comes from synchronized, complete data.
 def fano_factor(
     epochs,
     sampling_rate_hz=SAMPLING_RATE_HZ,
@@ -1283,9 +952,9 @@ def fano_factor(
     count_rows = []
     for epoch in epochs:
         data = epoch["data"].to_numpy(dtype=float)
-        if data.size == 0 or not np.isfinite(data).all():
+        channels = [values for values in data.T if np.isfinite(values).all()]
+        if not channels:
             continue
-        channels = list(data.T)
         n_bins = len(channels[0]) // bin_size
         counts = np.zeros(n_bins)
         for values in channels:
@@ -1305,8 +974,6 @@ def fano_factor(
             "start_sample": epoch["start_sample"],
             "mean_event_count": mean_count,
             "fano_factor": factor,
-            "n_channels": len(channels),
-            **epoch_labels(epoch),
         })
         for index, count in enumerate(counts):
             count_rows.append({
@@ -1315,312 +982,7 @@ def fano_factor(
                 "start_sample": epoch["start_sample"],
                 "time_seconds": index * bin_size / sampling_rate_hz,
                 "event_count": int(count),
-                **epoch_labels(epoch),
             })
-    return (
-        pd.DataFrame(summary_rows, columns=[
-            "subject_id", "condition", "start_sample", "mean_event_count", "fano_factor",
-            "n_channels", "quality_class", "epoch_seconds",
-        ]),
-        pd.DataFrame(count_rows, columns=[
-            "subject_id", "condition", "start_sample", "time_seconds", "event_count",
-            "quality_class", "epoch_seconds",
-        ]),
-    )
-
-
-def recording_order(pairs):
-    """(subject_id, condition) pairs sorted by subject, then Baseline, IFT, Cut."""
-    return sorted(
-        set(pairs),
-        key=lambda pair: (pair[0], CONDITION_ORDER.get(pair[1], len(CONDITION_ORDER))),
-    )
-
-
-# PURPOSE: One comparable row of metrics per recording for a chosen epoch set.
-# METHOD: The same Welch, specparam, LZC and Fano functions as the primary
-#   analysis. The spectral fit is labeled with set_label so this set is never
-#   pooled with another. Values are means over channels and epochs.
-# INPUT: Epochs (any mix), a set label, the recordings to report, epoch length.
-# OUTPUT: One row per recording. A recording with no epochs gets NaN metrics and
-#   the status "NOT READY: no eligible epochs".
-# NOTE: Epochs from one recording are not independent subjects.
-def summarize_epoch_set(epochs, set_label, recordings, epoch_seconds, sampling_rate_hz=SAMPLING_RATE_HZ):
-    band_names = [name for name, _, _ in FREQUENCY_BANDS]
-    metric_columns = [
-        *[f"abs_{name}" for name in band_names],
-        *[f"rel_{name}" for name in band_names],
-        "exponent_1_40", "lzc", "fano_factor",
-    ]
-    if epochs:
-        bands, spectra = welch_band_power(epochs, sampling_rate_hz)
-        fit, _ = spectral_exponent(spectra.assign(quality_class=set_label))
-        fit = fit[fit["frequency_range"] == "1-40 Hz"]
-        lzc = lempel_ziv_complexity(epochs)
-        fano, _ = fano_factor(epochs, sampling_rate_hz)
-
-    rows = []
-    for subject_id, condition in recordings:
-        chosen = [
-            epoch for epoch in epochs
-            if epoch["subject_id"] == subject_id and epoch["condition"] == condition
-        ]
-        row = {
-            "set": set_label,
-            "epoch_seconds": epoch_seconds,
-            "subject_id": subject_id,
-            "condition": condition,
-            "n_epochs": len(chosen),
-        }
-        if not chosen:
-            row.update({
-                "status": "NOT READY: no eligible epochs",
-                "n_channels": 0,
-                "retained_seconds": 0.0,
-                "mean_reconstructed_fraction": np.nan,
-                "median_reconstructed_fraction": np.nan,
-                "longest_reconstructed_gap_ms": np.nan,
-                **{column: np.nan for column in metric_columns},
-            })
-            rows.append(row)
-            continue
-
-        channel_sets = {tuple(epoch["data"].columns) for epoch in chosen}
-        fractions = [epoch.get("reconstructed_fraction", 0.0) for epoch in chosen]
-        longest = max(epoch.get("longest_reconstructed_gap_samples", 0) for epoch in chosen)
-        mine = lambda table: table[(table["subject_id"] == subject_id) & (table["condition"] == condition)]
-        band_means = mine(bands).groupby("band")[["absolute_power", "relative_power"]].mean()
-        row.update({
-            "status": "OK" if len(channel_sets) == 1 else "OK (channel sets differ between epochs)",
-            "n_channels": len(next(iter(channel_sets))),
-            "retained_seconds": len(chosen) * epoch_seconds,
-            "mean_reconstructed_fraction": float(np.mean(fractions)),
-            "median_reconstructed_fraction": float(np.median(fractions)),
-            "longest_reconstructed_gap_ms": longest * 1000.0 / sampling_rate_hz,
-            **{f"abs_{name}": band_means.loc[name, "absolute_power"] for name in band_names},
-            **{f"rel_{name}": band_means.loc[name, "relative_power"] for name in band_names},
-            "exponent_1_40": mine(fit)["exponent"].mean(),
-            "lzc": mine(lzc)["lzc"].mean(),
-            "fano_factor": mine(fano)["fano_factor"].mean(),
-        })
-        rows.append(row)
-    return pd.DataFrame(rows)
-
-
-def scenario_metrics(primary, secondary, recordings, epoch_seconds, thresholds=RECONSTRUCTION_SCENARIOS):
-    """summarize_epoch_set for every exploratory reconstructed-fraction scenario."""
-    tables = []
-    for threshold in thresholds:
-        chosen = scenario_epochs(primary, secondary, threshold)
-        table = summarize_epoch_set(chosen, scenario_label(threshold), recordings, epoch_seconds)
-        tables.append(table.assign(max_reconstructed_fraction=threshold))
-    return pd.concat(tables, ignore_index=True)
-
-
-def _recording_labels(pairs):
-    return [f"{subject_id} {condition}" for subject_id, condition in pairs]
-
-
-# WHAT: Figure A. Counts of CLEAN, RECONSTRUCTED and EXCLUDED windows per recording.
-# INPUT: The concatenated quality table (all recordings, both epoch lengths).
-def plot_quality_distribution(quality):
-    configs = sorted(quality["epoch_seconds"].unique())
-    pairs = recording_order(zip(quality["subject_id"], quality["condition"]))
-    plot_style.apply()
-    fig, axes = plt.subplots(1, len(configs), figsize=plot_style.SIZE["quality"], squeeze=False)
-    for axis, seconds in zip(axes[0], configs):
-        part = quality[quality["epoch_seconds"] == seconds]
-        bottom = np.zeros(len(pairs))
-        for quality_class in QUALITY_CLASSES:
-            counts = np.array([
-                ((part["subject_id"] == s) & (part["condition"] == c) & (part["quality_class"] == quality_class)).sum()
-                for s, c in pairs
-            ])
-            axis.bar(
-                _recording_labels(pairs), counts, bottom=bottom, width=plot_style.BAR_WIDTH,
-                color=plot_style.QUALITY_COLORS[quality_class], edgecolor=plot_style.WHITE,
-                linewidth=0.4, label=quality_class,
-            )
-            bottom += counts
-        axis.set_title(f"{seconds:g}-second windows")
-        axis.set_ylabel("Candidate windows")
-        axis.tick_params(axis="x", rotation=35)
-    axes[0][0].legend(title="Quality class")
-    fig.suptitle("Figure A. Epoch quality by recording")
-    return plot_style.finish(fig)
-
-
-# WHAT: Figure B. Reconstructed share of each window that has any reconstruction.
-# INPUT: The concatenated quality table. Windows with no reconstruction are counted
-#   in the panel note, not drawn.
-def plot_reconstruction_fraction(quality):
-    configs = sorted(quality["epoch_seconds"].unique())
-    complete = quality[quality["end_sample"] - quality["start_sample"] + 1 == quality["epoch_samples"]]
-    columns = (
-        ("reconstructed_fraction", "Whole epoch (all channels)"),
-        ("max_channel_reconstructed_fraction", "Most reconstructed channel"),
-    )
-    plot_style.apply()
-    fig, axes = plt.subplots(1, 2, figsize=plot_style.SIZE["quality"], sharey=False)
-    rng = np.random.default_rng(0)
-    for axis, (column, title) in zip(axes, columns):
-        for position, seconds in enumerate(configs):
-            part = complete[(complete["epoch_seconds"] == seconds) & (complete["n_reconstructed_samples"] > 0)]
-            values = 100 * part[column].to_numpy()
-            colors = [plot_style.QUALITY_COLORS[name] for name in part["quality_class"]]
-            jitter = rng.uniform(-0.15, 0.15, len(values))
-            axis.scatter(position + jitter, values, s=14, c=colors, alpha=0.85, linewidths=0)
-            if len(values):
-                axis.boxplot(
-                    values, positions=[position], widths=0.45, showfliers=False,
-                    medianprops={"color": plot_style.INK}, boxprops={"color": plot_style.MUTED},
-                    whiskerprops={"color": plot_style.MUTED}, capprops={"color": plot_style.MUTED},
-                )
-            n_zero = int(((complete["epoch_seconds"] == seconds) & (complete["n_reconstructed_samples"] == 0)).sum())
-            axis.annotate(
-                f"{len(values)} windows with reconstruction\n{n_zero} with none",
-                (position, 0), xytext=(0, -38), textcoords="offset points",
-                ha="center", va="top", fontsize=plot_style.ANNOTATION_SIZE + 1, color=plot_style.MUTED,
-            )
-        axis.set_xticks(range(len(configs)), [f"{seconds:g} s" for seconds in configs])
-        axis.set_ylabel("Reconstructed samples (%)")
-        axis.set_title(title)
-    handles = [
-        plt.Line2D([], [], marker="o", linestyle="", color=plot_style.QUALITY_COLORS[name], label=name)
-        for name in ("RECONSTRUCTED", "EXCLUDED")
-    ]
-    axes[1].legend(handles=handles, title="Quality class")
-    fig.suptitle("Figure B. Reconstructed share of windows, 5 s vs 10 s")
-    fig = plot_style.finish(fig)
-    fig.subplots_adjust(bottom=0.24)
-    return fig
-
-
-# WHAT: Figure C. Longest original gap against reconstructed share, per window.
-# NOTE: The gap length is the full original gap, even if it crosses the window edge.
-def plot_gap_vs_quality(quality):
-    configs = sorted(quality["epoch_seconds"].unique())
-    complete = quality[quality["end_sample"] - quality["start_sample"] + 1 == quality["epoch_samples"]]
-    plot_style.apply()
-    fig, axes = plt.subplots(1, len(configs), figsize=plot_style.SIZE["quality"], sharex=True, squeeze=False)
-    for axis, seconds in zip(axes[0], configs):
-        part = complete[complete["epoch_seconds"] == seconds]
-        for quality_class in QUALITY_CLASSES:
-            subset = part[part["quality_class"] == quality_class]
-            axis.scatter(
-                subset["longest_gap_ms"], 100 * subset["reconstructed_fraction"], s=18, alpha=0.8,
-                color=plot_style.QUALITY_COLORS[quality_class], linewidths=0,
-                label=f"{quality_class} ({len(subset)})",
-            )
-        axis.axvline(GAP_MEDIUM_MAX * 1000.0 / SAMPLING_RATE_HZ, color=plot_style.MUTED, linewidth=0.8, linestyle=(0, (3, 2)))
-        axis.set_title(f"{seconds:g}-second windows")
-        axis.set_xlabel("Longest original gap in window (ms)")
-        axis.set_ylabel("Reconstructed samples, whole epoch (%)")
-        axis.legend()
-    fig.suptitle("Figure C. Gap duration vs reconstructed share (dashed line: 500 ms fill limit)")
-    return plot_style.finish(fig)
-
-
-# WHAT: Figure D. Mean Welch PSD of CLEAN and RECONSTRUCTED epochs, per recording.
-# NOTE: Descriptive only. The two lines come from different epochs of the same
-#   recording, so the difference does not isolate the effect of reconstruction.
-def plot_clean_vs_reconstructed_spectra(clean_spectra, reconstructed_spectra):
-    pairs = recording_order(
-        set(zip(clean_spectra["subject_id"], clean_spectra["condition"]))
-        & set(zip(reconstructed_spectra["subject_id"], reconstructed_spectra["condition"]))
-    )
-    plot_style.apply()
-    if not pairs:
-        fig, axis = plt.subplots(figsize=plot_style.SIZE["signal"])
-        axis.text(0.5, 0.5, "No recording has both CLEAN and RECONSTRUCTED epochs", ha="center", va="center")
-        axis.set_axis_off()
-        return fig
-    fig, axes = plt.subplots(1, len(pairs), figsize=plot_style.SIZE["quality"], sharey=True, squeeze=False)
-    for axis, (subject_id, condition) in zip(axes[0], pairs):
-        for label, table in (("CLEAN", clean_spectra), ("RECONSTRUCTED", reconstructed_spectra)):
-            part = table[(table["subject_id"] == subject_id) & (table["condition"] == condition)]
-            mean = part.groupby("frequency")["power"].mean()
-            n_epochs = part["start_sample"].nunique()
-            axis.semilogy(
-                mean.index, mean.to_numpy(), color=plot_style.QUALITY_COLORS[label],
-                linewidth=plot_style.LINE_WIDTH, label=f"{label} ({n_epochs} epochs)",
-            )
-        axis.set_xlim(1, 40)
-        axis.set_xlabel("Frequency (Hz)")
-        axis.set_title(f"{subject_id} {condition}")
-        axis.legend()
-    axes[0][0].set_ylabel("Power")
-    fig.suptitle("Figure D. CLEAN vs RECONSTRUCTED spectra (descriptive: different epochs, not a matched comparison)")
-    return plot_style.finish(fig)
-
-
-# WHAT: Figure E. How the metrics move as RECONSTRUCTED epochs are admitted.
-# INPUT: The table from scenario_metrics. Exploratory scenarios, not conclusions.
-def plot_metric_sensitivity(metrics):
-    panels = (
-        ("rel_Alpha", "Relative alpha"),
-        ("rel_Delta", "Relative delta"),
-        ("exponent_1_40", "Exponent, 1-40 Hz"),
-        ("lzc", "Normalized LZC"),
-        ("fano_factor", "Fano factor"),
-    )
-    pairs = recording_order(zip(metrics["subject_id"], metrics["condition"]))
-    plot_style.apply()
-    fig, axes = plt.subplots(1, len(panels), figsize=plot_style.SIZE["sensitivity"])
-    for axis, (column, title) in zip(axes, panels):
-        for subject_id, condition in pairs:
-            part = metrics[(metrics["subject_id"] == subject_id) & (metrics["condition"] == condition)]
-            part = part.sort_values("max_reconstructed_fraction")
-            axis.plot(
-                100 * part["max_reconstructed_fraction"], part[column], marker="o", markersize=3,
-                color=plot_style.CONDITION_COLORS[condition], linewidth=plot_style.THIN_LINE,
-                linestyle="-" if subject_id == "014" else (0, (4, 2)),
-                label=f"{subject_id} {condition}",
-            )
-        axis.set_title(title)
-        axis.set_xlabel("Max reconstructed share\nper channel (%)")
-        axis.set_xticks([100 * value for value in RECONSTRUCTION_SCENARIOS])
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.suptitle("Figure E. Metric sensitivity to admitting RECONSTRUCTED epochs (0% = CLEAN only)")
-    fig = plot_style.finish(fig)
-    fig.subplots_adjust(bottom=0.3)
-    fig.legend(handles, labels, loc="lower center", ncol=len(labels), frameon=False)
-    return fig
-
-
-# WHAT: Figure F. Seconds of recording each scenario keeps, per recording.
-# INPUT: The table from scenario_summary.
-def plot_data_retention(scenarios):
-    configs = sorted(scenarios["epoch_seconds"].unique())
-    thresholds = sorted(scenarios["max_reconstructed_fraction"].unique())
-    pairs = recording_order(zip(scenarios["subject_id"], scenarios["condition"]))
-    width = 0.8 / len(thresholds)
-    plot_style.apply()
-    fig, axes = plt.subplots(1, len(configs), figsize=plot_style.SIZE["quality"], sharey=True, squeeze=False)
-    for axis, seconds in zip(axes[0], configs):
-        part = scenarios[scenarios["epoch_seconds"] == seconds]
-        for index, threshold in enumerate(thresholds):
-            heights = [
-                part[(part["subject_id"] == s) & (part["condition"] == c)
-                     & (part["max_reconstructed_fraction"] == threshold)]["retained_seconds"].sum()
-                for s, c in pairs
-            ]
-            axis.bar(
-                np.arange(len(pairs)) + (index - (len(thresholds) - 1) / 2) * width, heights, width,
-                color=plot_style.SCENARIO_COLORS[index % len(plot_style.SCENARIO_COLORS)],
-                label=scenario_label(threshold),
-            )
-        axis.set_xticks(np.arange(len(pairs)), _recording_labels(pairs), rotation=35)
-        axis.set_title(f"{seconds:g}-second epochs")
-        axis.set_ylabel("Retained recording (s)")
-    handles, labels = axes[0][0].get_legend_handles_labels()
-    fig.suptitle("Figure F. Data retention: CLEAN only vs exploratory scenarios")
-    fig = plot_style.finish(fig)
-    fig.subplots_adjust(bottom=0.3)
-    fig.legend(
-        handles, labels, title="Accepted max reconstructed share per channel",
-        loc="lower center", ncol=len(labels), frameon=False,
-    )
-    return fig
+    return pd.DataFrame(summary_rows), pd.DataFrame(count_rows)
 
 # endregion
