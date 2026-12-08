@@ -21,6 +21,15 @@ CONDITION_COLORS = {
     "Cut": "#2C3D6B",
 }
 
+# Epoch provenance classes: recorded, reconstructed, unusable.
+QUALITY_COLORS = {
+    "CLEAN": "#1E6B62",
+    "RECONSTRUCTED": "#C4622D",
+    "EXCLUDED": "#B9B0A2",
+}
+# Exploratory acceptance scenarios, from CLEAN only to the loosest threshold.
+SCENARIO_COLORS = ["#1A4A45", "#4F8A80", "#8AADA4", "#E4B48A", "#C4622D"]
+
 SIGNAL_BEFORE = "#8C8378"
 SIGNAL_AFTER = "#1E6B62"
 IMPUTED = "#8E3B3B"
@@ -41,6 +50,8 @@ SIZE = {
     "imputation": (10.4, 6.0),
     "events": (12.0, 6.0),
     "channels": (10.4, 4.7),
+    "quality": (12.0, 4.6),
+    "sensitivity": (15.0, 4.0),
 }
 
 LINE_WIDTH = 1.15
@@ -126,5 +137,9 @@ def finish(fig, grid="y"):
     if fig._suptitle is not None:
         fig._suptitle.set_color(INK)
         fig._suptitle.set_fontsize(SUPTITLE_SIZE)
-    fig.tight_layout()
+    # A colorbar axis is not compatible with tight_layout and raises a warning.
+    if any(axis.get_label() == "<colorbar>" for axis in fig.axes):
+        fig.subplots_adjust(top=0.86 if fig._suptitle is not None else 0.94, right=0.9)
+    else:
+        fig.tight_layout()
     return fig
