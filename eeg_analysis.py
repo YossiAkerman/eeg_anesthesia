@@ -661,13 +661,13 @@ def signal_viewer(imputed_recordings, filtered_recordings, sampling_rate_hz=SAMP
 EPOCH_SECONDS = 5
 MAX_IMPUTED_FRACTION = 0.05
 WELCH_NPERSEG = 1000
-# A boundary belongs to the higher band. Gamma keeps 40 Hz, which is the filter edge.
+# A boundary belongs to the higher band. Gamma keeps 60 Hz, the upper filter edge.
 FREQUENCY_BANDS = (
     ("Delta", 1, 4),
     ("Theta", 4, 8),
     ("Alpha", 8, 13),
     ("Beta", 13, 30),
-    ("Gamma", 30, 40),
+    ("Gamma", 30, 60),
 )
 FANO_Z_THRESHOLD = 2.0
 FANO_BIN_SECONDS = 0.008
@@ -775,11 +775,11 @@ def prepare_recording(
 #   power is the area under that band. Relative power divides by the sum of
 #   the five band areas. Results stay at epoch level so the notebook can average them.
 # INPUT: Epochs from prepare_recording.
-# OUTPUT: band_power rows and the matching power spectra from 1 to 40 Hz.
+# OUTPUT: band_power rows and the matching power spectra from 1 to 60 Hz.
 # PARAMETERS: fs=500, nperseg=1000 (0.5 Hz bins). Overlap is SciPy's default,
 #   half of nperseg. Bands are delta 1-4, theta 4-8, alpha 8-13, beta 13-30,
-#   gamma 30-40 Hz. A shared boundary goes to the higher band, and 40 Hz stays in gamma.
-# LIMITATIONS: This is power, not a consciousness score. The 1 Hz and 40 Hz
+#   gamma 30-60 Hz. A shared boundary goes to the higher band, and 60 Hz stays in gamma.
+# LIMITATIONS: This is power, not a consciousness score. The 1 Hz and 60 Hz
 #   filter edges still shape the spectrum.
 def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NPERSEG):
     band_rows = []
@@ -790,7 +790,7 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
             if not np.isfinite(values).all():
                 continue
             frequencies, power = welch(values, fs=sampling_rate_hz, nperseg=nperseg)
-            in_range = (frequencies >= 1) & (frequencies <= 40)
+            in_range = (frequencies >= 1) & (frequencies <= 60)
             for frequency, value in zip(frequencies[in_range], power[in_range]):
                 spectrum_rows.append({
                     "subject_id": epoch["subject_id"],
@@ -823,14 +823,14 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, nperseg=WELCH_NP
 # METHOD: Average the Welch spectrum across epochs within each channel, then
 #   fit specparam in fixed aperiodic mode. The exponent is positive: a larger
 #   value is a steeper fall in log-log space. The same spectrum is fit on
-#   1-40 Hz, 1-20 Hz, and 20-40 Hz.
+#   1-60 Hz, 1-30 Hz, and 30-60 Hz.
 # INPUT: The spectrum table returned by welch_band_power.
 # OUTPUT: One exponent per subject, condition, channel, and frequency range,
-#   plus the 1-40 Hz aperiodic curve used for the log-log figure.
+#   plus the 1-60 Hz aperiodic curve used for the log-log figure.
 # PARAMETERS: specparam aperiodic_mode="fixed". Peak limits are only there so
 #   the aperiodic fit is not pulled toward a narrow peak.
-# LIMITATIONS: This is not a consciousness measure. The 1 Hz and 40 Hz filter
-#   edges can bend the fit. 20 Hz is included in both split ranges.
+# LIMITATIONS: This is not a consciousness measure. The 1 Hz and 60 Hz filter
+#   edges can bend the fit. 30 Hz is included in both split ranges.
 def spectral_exponent(spectra):
     from specparam import SpectralModel
 
@@ -850,7 +850,7 @@ def spectral_exponent(spectra):
     )
     fit_rows = []
     curve_rows = []
-    ranges = (("1-40 Hz", 1, 40), ("1-20 Hz", 1, 20), ("20-40 Hz", 20, 40))
+    ranges = (("1-60 Hz", 1, 60), ("1-30 Hz", 1, 30), ("30-60 Hz", 30, 60))
     for (subject_id, condition, channel), channel_spectrum in averaged.groupby(
         ["subject_id", "condition", "channel"]
     ):
@@ -885,7 +885,7 @@ def spectral_exponent(spectra):
                 "exponent": exponent,
                 "r_squared": r_squared,
             })
-            if label == "1-40 Hz" and np.isfinite(exponent):
+            if label == "1-60 Hz" and np.isfinite(exponent):
                 fitted = 10 ** (offset - exponent * np.log10(frequencies[selected]))
                 for frequency, observed, predicted in zip(frequencies[selected], power[selected], fitted):
                     curve_rows.append({
