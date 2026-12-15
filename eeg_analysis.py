@@ -22,7 +22,10 @@ CONDITIONS = ("Baseline", "IFT", "Cut")
 PASSBAND_HZ = (1.0, 60.0)
 FILTER_ORDER = 4
 # Five seconds retains short runs; compare with ten seconds in the notebook.
-EPOCH_SECONDS = 5
+# Provisional study decision: compare 10/5/3/2 s BEFORE fitting metrics.
+# 3 s retains more clean time than 5 s, with two 2-s Welch segments per epoch.
+# This is a reproducible compromise, not proof of universally optimal duration.
+EPOCH_SECONDS = 3
 WELCH_SECONDS = 2  # 500 * 2 = 1000 samples; frequency spacing = 1 / 2 Hz. [S1]
 # Descriptive categories and exploratory interpolation cap, not validated limits.
 SHORT_GAP_SECONDS = 0.1
@@ -258,6 +261,28 @@ def prepare_dataset(dataset, filtered_recordings, epoch_seconds=EPOCH_SECONDS):
         reports.append(report)
         epochs.extend(accepted)
     return pd.DataFrame(reports), epochs
+
+
+def compare_epoch_lengths(dataset, filtered_recordings, lengths=(10, 5, 3, 2),
+                          welch_seconds=WELCH_SECONDS):
+    """Pilot before metrics: clean-time retention and Welch segments per epoch.
+
+    Use identical recordings, matched channels, filters and rejection rules.
+    No metric value is used to pick an epoch length.
+    """
+    fs = dataset["sampling_rate_hz"]
+    welch_n = sample_count(welch_seconds, fs)
+    hop = welch_n // 2  # Hann window, 50% overlap. [S1]
+    comparisons = []
+    for seconds in lengths:
+        epoch_n = sample_count(seconds, fs)
+        if epoch_n < welch_n:
+            raise ValueError("Epoch cannot be shorter than its Welch segment")
+        report, _ = prepare_dataset(dataset, filtered_recordings, epoch_seconds=seconds)
+        report.insert(0, "epoch_seconds", seconds)
+        report["welch_segments_per_epoch"] = 1 + (epoch_n - welch_n) // hop
+        comparisons.append(report)
+    return pd.concat(comparisons, ignore_index=True)
 
 
 def epoch_channels(epochs):
