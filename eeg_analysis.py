@@ -1,9 +1,8 @@
-"""Readable EEG analysis. Scientific choices and sources are in EEG_Research.ipynb.
+"""EEG analysis after a linear fill of short gaps.
 
-Primary analysis: original finite runs, matched channels, complete fixed-grid epochs.
-Interpolation is exploratory and never feeds the primary metrics.
-Source keys: S1 Welch; S2 Butterworth; S3 sosfiltfilt; S4 PCHIP;
-S5 specparam; S6 Maschke 2024; S7 authors' Fano code; S8 AntroPy.
+A short gap is at most 0.1 s and has observed samples on both sides.
+Medium and long gaps stay missing. PCHIP and splines are not used here.
+The analysis window is one of 2, 3, 4, or 5 seconds, chosen by retained time.
 """
 
 from pathlib import Path
@@ -12,30 +11,25 @@ import re
 import numpy as np
 import pandas as pd
 from scipy.integrate import trapezoid
-from scipy.interpolate import PchipInterpolator
 from scipy.signal import butter, sosfiltfilt, welch
 
 # Acquisition information supplied with the project, not inferred from CSV values.
 SAMPLING_RATE_HZ = 500
 CONDITIONS = ("Baseline", "IFT", "Cut")
-# User-selected scope and inherited filter order; not empirically optimized. [S2]
 PASSBAND_HZ = (1.0, 60.0)
 FILTER_ORDER = 4
-# Five seconds retains short runs; compare with ten seconds in the notebook.
-# Provisional study decision: compare 10/5/3/2 s BEFORE fitting metrics.
-# 3 s retains more clean time than 5 s, with two 2-s Welch segments per epoch.
-# This is a reproducible compromise, not proof of universally optimal duration.
-EPOCH_SECONDS = 3
-WELCH_SECONDS = 2  # 500 * 2 = 1000 samples; frequency spacing = 1 / 2 Hz. [S1]
-# Descriptive categories and exploratory interpolation cap, not validated limits.
+# Short gaps are filled. Medium stops at 0.5 s and is only a length label.
 SHORT_GAP_SECONDS = 0.1
 MAX_GAP_SECONDS = 0.5
+CANDIDATE_SECONDS = (2, 3, 4, 5)
+WELCH_SECONDS = 2  # 500 * 2 = 1000 samples; frequency spacing = 1 / 2 Hz.
 FREQUENCY_BANDS = (
     ("Delta", 1, 4), ("Theta", 4, 8), ("Alpha", 8, 13),
     ("Beta", 13, 30), ("Gamma", 30, 60),
 )
-FANO_Z_THRESHOLD = 2.0  # Published starting point, checked by sensitivity. [S6]
+FANO_Z_THRESHOLD = 2.0
 EPOCH_KEYS = ("subject_id", "condition", "start_sample")
+METRIC_COLUMNS = [name for name, _, _ in FREQUENCY_BANDS] + ["exponent", "lzc", "fano_factor", "n_epochs"]
 
 
 def sample_count(seconds, sampling_rate_hz):
@@ -47,7 +41,7 @@ def sample_count(seconds, sampling_rate_hz):
 
 
 def true_runs(mask):
-    """Return (start, stop) pairs for True runs; stop is EXCLUSIVE, like slicing."""
+    """Return (start, stop) pairs for True runs; stop is exclusive, like slicing."""
     changes = np.diff(np.r_[False, np.asarray(mask, dtype=bool), False].astype(int))
     return zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1))
 
@@ -65,7 +59,7 @@ def recording_name(filename):
 
 
 def load_recordings(data_dir="data", sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Load numeric Ch* columns; preserve NaNs/metadata and reject invalid cells."""
+    """Load numeric Ch* columns; preserve NaNs and reject invalid cells."""
     sample_count(1, sampling_rate_hz)
     paths = sorted(Path(data_dir).glob("*.csv"))
     if not paths:
@@ -114,12 +108,6 @@ def recording_summary(dataset):
     return pd.DataFrame(rows)
 
 
-def missing_percent_by_channel(dataset):
-    """One row per recording and one column per channel, in percent."""
-    return pd.DataFrame({key: 100 * record["eeg"].isna().mean()
-                         for key, record in dataset["recordings"].items()}).T
-
-
 def common_channels(dataset):
     """Choose the same available channel names across all recordings of a subject."""
     common = {}
@@ -132,7 +120,7 @@ def common_channels(dataset):
 
 
 def classify_missing_gaps(dataset):
-    """Locate original NaN runs. Categories describe length; they are not accuracy claims."""
+    """Locate original NaN runs. Categories describe length; they do not fill anything."""
     rows = []
     fs = dataset["sampling_rate_hz"]
     for record in dataset["recordings"].values():
@@ -163,116 +151,101 @@ def classify_missing_gaps(dataset):
     return summary.fillna(0).astype(int).reset_index(), details
 
 
-def impute_recording(signal, max_gap_seconds=MAX_GAP_SECONDS, sampling_rate_hz=SAMPLING_RATE_HZ):
-    """Exploratory copy: linear for one missing sample, PCHIP for bounded short gaps. [S4]
+def fill_short_gaps(signal, max_gap_seconds=SHORT_GAP_SECONDS, sampling_rate_hz=SAMPLING_RATE_HZ):
+    """Copy the signal and draw a straight line across each interior gap of at most 0.1 s.
 
-    All interpolation uses original observations. Long/edge gaps stay NaN.
-    This output is for inspection only; the primary pipeline does not use it.
+    The line uses only the observed samples on that channel. A medium gap, a long
+    gap, an empty channel, and a gap with no sample on one side stay NaN.
     """
     limit = sample_count(max_gap_seconds, sampling_rate_hz)
     filled, rows = signal.copy(), []
     for channel in signal:
-        values = signal[channel].to_numpy()
+        values = signal[channel].to_numpy(dtype=float)
         known = np.flatnonzero(np.isfinite(values))
-        interpolator = PchipInterpolator(known, values[known], extrapolate=False) if len(known) >= 2 else None
+        column = filled.columns.get_loc(channel)
         for start, stop in true_runs(np.isnan(values)):
             length = stop - start
             method = "unfilled"
-            if interpolator is not None and length <= limit and known[0] < start and stop <= known[-1]:
+            interior = known.size >= 2 and known[0] < start and stop <= known[-1]
+            if length <= limit and interior:
                 missing = np.arange(start, stop)
-                estimate = np.interp(missing, known, values[known]) if length == 1 else interpolator(missing)
-                filled.loc[filled.index[start:stop], channel] = estimate
-                method = "linear" if length == 1 else "pchip_exploratory"
+                filled.iloc[start:stop, column] = np.interp(missing, known, values[known])
+                method = "linear"
             rows.append((channel, start, stop - 1, length, method))
-    return filled, pd.DataFrame(rows, columns=["channel", "start_sample", "end_sample", "n_samples", "method"])
+    log = pd.DataFrame(rows, columns=["channel", "start_sample", "end_sample", "n_samples", "method"])
+    return filled, log
 
 
 def bandpass_recording(signal, sampling_rate_hz=SAMPLING_RATE_HZ,
-                       passband=PASSBAND_HZ, order=FILTER_ORDER, edge_seconds=0):
-    """Filter each finite original run separately. Short runs become NaN. [S2, S3]
-
-    edge_seconds optionally drops each run's edges for a sensitivity check.
-    Zero trimming retains data; it does not guarantee absence of edge artifacts.
-    """
-    if edge_seconds < 0:
-        raise ValueError("edge_seconds cannot be negative")
-    trim = sample_count(edge_seconds, sampling_rate_hz) if edge_seconds else 0
+                       passband=PASSBAND_HZ, order=FILTER_ORDER):
+    """Filter each finite run separately. A run too short for sosfiltfilt stays NaN."""
     sos = butter(order, passband, btype="bandpass", fs=sampling_rate_hz, output="sos")
-    # SciPy's documented default, not a scientific artifact-rejection threshold. [S3]
     padlen = 3 * (2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum()))
     result = pd.DataFrame(np.nan, index=signal.index, columns=signal.columns)
     filtered_runs = short_runs = 0
     for channel in signal:
         values = signal[channel].to_numpy()
+        column = result.columns.get_loc(channel)
         for start, stop in true_runs(np.isfinite(values)):
-            if stop - start <= max(padlen, 2 * trim):
+            if stop - start <= padlen:
                 short_runs += 1
                 continue
-            filtered = sosfiltfilt(sos, values[start:stop], padlen=padlen)
-            result.loc[result.index[start + trim:stop - trim], channel] = filtered[trim:len(filtered)-trim]
+            result.iloc[start:stop, column] = sosfiltfilt(sos, values[start:stop], padlen=padlen)
             filtered_runs += 1
-    return result, dict(filtered_runs=filtered_runs, excluded_short_runs=short_runs,
-                        pad_samples=int(padlen), edge_samples=trim)
+    return result, dict(filtered_runs=filtered_runs, excluded_short_runs=short_runs, pad_samples=int(padlen))
 
 
-def prepare_recording(original, filtered, subject_id, condition, channels,
-                      sampling_rate_hz=SAMPLING_RATE_HZ, epoch_seconds=EPOCH_SECONDS):
-    """Select complete fixed-grid epochs with observed, finite, nonconstant channels.
-
-    filtered MUST come from original, not an interpolated copy. No 5% tolerance.
-    Counts distinguish full rejected epochs from the incomplete trailing samples.
-    """
-    if not original.index.equals(filtered.index) or not original.columns.equals(filtered.columns):
-        raise ValueError("Original and filtered recordings must have matching axes")
-    if original.empty:
+def prepare_recording(filtered, subject_id, condition, channels,
+                      sampling_rate_hz=SAMPLING_RATE_HZ, epoch_seconds=2):
+    """Keep fixed-grid epochs whose matched channels are finite and non-constant."""
+    if filtered.empty:
         raise ValueError("Cannot prepare epochs from an empty recording")
+    missing_names = [name for name in channels if name not in filtered.columns]
+    if missing_names:
+        raise ValueError(f"Channels not in the recording: {missing_names}")
     length = sample_count(epoch_seconds, sampling_rate_hz)
     epochs, missing, flat = [], 0, 0
-    n_full = len(original) // length
+    n_full = len(filtered) // length
     for start in range(0, n_full * length, length):
-        raw = original.iloc[start:start + length][channels].to_numpy()
         block = filtered.iloc[start:start + length][channels]
-        if not channels or not np.isfinite(raw).all() or not np.isfinite(block.to_numpy()).all():
+        values = block.to_numpy(dtype=float)
+        if not channels or not np.isfinite(values).all():
             missing += 1
             continue
-        if (raw.std(axis=0) == 0).any() or (block.std(ddof=0) == 0).any():
+        if (block.std(ddof=0) == 0).any():
             flat += 1
             continue
         epochs.append(dict(subject_id=subject_id, condition=condition,
                            start_sample=start, data=block.reset_index(drop=True)))
     seconds_used = len(epochs) * epoch_seconds
     report = dict(subject_id=subject_id, condition=condition, n_channels=len(channels),
-                  channels_used=", ".join(channels), duration_seconds=len(original)/sampling_rate_hz,
+                  channels_used=", ".join(channels), duration_seconds=len(filtered) / sampling_rate_hz,
                   n_full_epochs=n_full, n_usable_epochs=len(epochs), rejected_missing=missing,
                   rejected_flat=flat, seconds_used=seconds_used,
-                  retained_percent=100 * seconds_used * sampling_rate_hz / len(original),
-                  tail_seconds=(len(original) % length) / sampling_rate_hz)
+                  retained_percent=100 * seconds_used * sampling_rate_hz / len(filtered),
+                  tail_seconds=(len(filtered) % length) / sampling_rate_hz)
     return report, epochs
 
 
-def prepare_dataset(dataset, filtered_recordings, epoch_seconds=EPOCH_SECONDS):
-    """Match channels within each subject and collect its epochs and readiness rows."""
+def prepare_dataset(dataset, filtered_recordings, epoch_seconds):
+    """Match channels within each subject and collect its epochs."""
     channels = common_channels(dataset)
     reports, epochs = [], []
     for key, record in dataset["recordings"].items():
-        report, accepted = prepare_recording(record["eeg"], filtered_recordings[key],
-            record["subject_id"], record["condition"], channels[record["subject_id"]],
-            dataset["sampling_rate_hz"], epoch_seconds)
+        report, accepted = prepare_recording(
+            filtered_recordings[key], record["subject_id"], record["condition"],
+            channels[record["subject_id"]], dataset["sampling_rate_hz"], epoch_seconds)
         reports.append(report)
         epochs.extend(accepted)
     return pd.DataFrame(reports), epochs
 
 
-def compare_epoch_lengths(dataset, filtered_recordings, lengths=(10, 5, 3, 2),
+def compare_epoch_lengths(dataset, filtered_recordings, lengths=CANDIDATE_SECONDS,
                           welch_seconds=WELCH_SECONDS):
-    """Pilot before metrics: clean-time retention and Welch segments per epoch.
-
-    Use identical recordings, matched channels, filters and rejection rules.
-    No metric value is used to pick an epoch length.
-    """
+    """Count retained seconds at each candidate length. No metric is computed here."""
     fs = dataset["sampling_rate_hz"]
     welch_n = sample_count(welch_seconds, fs)
-    hop = welch_n // 2  # Hann window, 50% overlap. [S1]
+    hop = welch_n // 2
     comparisons = []
     for seconds in lengths:
         epoch_n = sample_count(seconds, fs)
@@ -285,8 +258,18 @@ def compare_epoch_lengths(dataset, filtered_recordings, lengths=(10, 5, 3, 2),
     return pd.concat(comparisons, ignore_index=True)
 
 
+def select_epoch_seconds(comparison):
+    """Pick the length with the most retained seconds. A tie goes to the longer length."""
+    totals = comparison.groupby("epoch_seconds")["seconds_used"].sum()
+    if totals.empty:
+        raise ValueError("Epoch comparison is empty")
+    best = totals.max()
+    tied = totals.index[np.isclose(totals.to_numpy(), best)]
+    return int(max(tied))
+
+
 def epoch_channels(epochs):
-    """Yield metadata, channel and samples; never silently drop an invalid channel."""
+    """Yield metadata, channel, and samples; reject a non-finite channel."""
     for epoch in epochs:
         info = {key: epoch[key] for key in EPOCH_KEYS}
         for channel in epoch["data"]:
@@ -297,7 +280,7 @@ def epoch_channels(epochs):
 
 
 def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, segment_seconds=WELCH_SECONDS):
-    """Return band powers and linear PSD, separately for every epoch and channel. [S1]"""
+    """Return band powers and linear PSD for every epoch and channel."""
     nperseg = sample_count(segment_seconds, sampling_rate_hz)
     if sampling_rate_hz / 2 < PASSBAND_HZ[1]:
         raise ValueError("Requested frequency bands exceed the Nyquist frequency")
@@ -313,7 +296,6 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, segment_seconds=
                        for f, p in zip(frequency[in_range], psd[in_range]))
         absolute = {}
         for name, low, high in FREQUENCY_BANDS:
-            # Both boundaries are included. A shared point has zero area.
             points = np.r_[low, frequency[(frequency > low) & (frequency < high)], high]
             absolute[name] = trapezoid(np.interp(points, frequency, psd), x=points)
         total = sum(absolute.values())
@@ -325,11 +307,7 @@ def welch_band_power(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, segment_seconds=
 
 
 def spectral_exponent(spectra, fit_range=PASSBAND_HZ, mode="fixed"):
-    """Fit each channel's mean PSD; return fit diagnostics and plotted curves. [S5]
-
-    Uses tested specparam 2.0.0rc7. Linear input; model works internally in log10.
-    Fixed/knee and range sensitivity belong in the notebook, not hidden defaults.
-    """
+    """Fit each channel's mean PSD. Linear input; specparam works in log10."""
     from specparam import SpectralModel
     from specparam.modutils.errors import FitError
 
@@ -347,8 +325,7 @@ def spectral_exponent(spectra, fit_range=PASSBAND_HZ, mode="fixed"):
         if len(frequency) < 3 or not np.isfinite(power).all() or (power <= 0).any():
             fits.append({**info, "status": "invalid PSD or fewer than three points"})
             continue
-        # At least two frequency intervals per peak; upper limit is library default. [S5]
-        model = SpectralModel(aperiodic_mode=mode, peak_width_limits=(2*np.diff(frequency).min(), 12),
+        model = SpectralModel(aperiodic_mode=mode, peak_width_limits=(2 * np.diff(frequency).min(), 12),
                               verbose=False, debug=True)
         try:
             model.fit(frequency, power, freq_range=fit_range)
@@ -374,7 +351,7 @@ def spectral_exponent(spectra, fit_range=PASSBAND_HZ, mode="fixed"):
 
 
 def lempel_ziv_complexity(epochs):
-    """Mean-threshold binary LZC per epoch/channel, normalized by sequence length. [S6, S8]"""
+    """Mean-threshold binary LZC per epoch and channel, normalized by sequence length."""
     from antropy import lziv_complexity
 
     rows = []
@@ -385,12 +362,7 @@ def lempel_ziv_complexity(epochs):
 
 
 def fano_factor(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, threshold=FANO_Z_THRESHOLD, bin_samples=1):
-    """Fano of summed excursion-peak counts. Default: one bin per sample. [S6, S7]
-
-    One event at the extreme of each positive/negative excursion, not its onset.
-    Epoch-local normalization and 5-s averaging remain project adaptations.
-    A boundary-truncated excursion contributes its observed extreme; no events -> NaN.
-    """
+    """Fano of summed excursion-peak counts. One event at each excursion extreme."""
     if threshold <= 0 or not np.isfinite(threshold) or bin_samples < 1 or int(bin_samples) != bin_samples:
         raise ValueError("Use a positive threshold and a positive integer bin_samples")
     if not np.isfinite(sampling_rate_hz) or sampling_rate_hz <= 0:
@@ -413,14 +385,38 @@ def fano_factor(epochs, sampling_rate_hz=SAMPLING_RATE_HZ, threshold=FANO_Z_THRE
                 for start, stop in true_runs(signed > threshold):
                     events[start + np.argmax(signed[start:stop])] += 1
         n_bins = len(events) // bin_samples
-        counts = events[:n_bins*bin_samples].reshape(n_bins, bin_samples).sum(axis=1)
+        counts = events[:n_bins * bin_samples].reshape(n_bins, bin_samples).sum(axis=1)
         mean = counts.mean()
-        summaries.append({**info, "fano_factor": counts.var(ddof=0)/mean if mean else np.nan,
+        summaries.append({**info, "fano_factor": counts.var(ddof=0) / mean if mean else np.nan,
                           "mean_event_count": mean, "n_events": int(counts.sum()),
-                          "n_channels": data.shape[1], "bin_seconds": bin_samples/sampling_rate_hz,
+                          "n_channels": data.shape[1], "bin_seconds": bin_samples / sampling_rate_hz,
                           "tail_samples": len(events) % bin_samples})
-        traces.extend({**info, "time_seconds": index*bin_samples/sampling_rate_hz,
+        traces.extend({**info, "time_seconds": index * bin_samples / sampling_rate_hz,
                        "event_count": int(count)} for index, count in enumerate(counts))
     return (pd.DataFrame(summaries, columns=[*EPOCH_KEYS, "fano_factor", "mean_event_count", "n_events",
                                            "n_channels", "bin_seconds", "tail_samples"]),
             pd.DataFrame(traces, columns=[*EPOCH_KEYS, "time_seconds", "event_count"]))
+
+
+def metric_summary(epochs, sampling_rate_hz=SAMPLING_RATE_HZ):
+    """Mean relative band power, spectral exponent, LZC, and Fano for each recording."""
+    columns = ["subject_id", "condition", *METRIC_COLUMNS]
+    if not epochs:
+        return pd.DataFrame(columns=columns)
+    keys = ["subject_id", "condition"]
+    bands, spectra = welch_band_power(epochs, sampling_rate_hz)
+    relative = (bands.groupby(keys + ["band"])["relative_power"].mean()
+                .unstack("band")
+                .reindex(columns=[name for name, _, _ in FREQUENCY_BANDS]))
+    fits, _ = spectral_exponent(spectra)
+    ok = fits.loc[fits["status"] == "ok"]
+    lzc = lempel_ziv_complexity(epochs).groupby(keys)["lzc"].mean()
+    fano, _ = fano_factor(epochs, sampling_rate_hz)
+    counts = (pd.DataFrame([{key: epoch[key] for key in keys} for epoch in epochs])
+              .groupby(keys).size().rename("n_epochs"))
+    summary = relative.join(lzc.rename("lzc")).join(fano.groupby(keys)["fano_factor"].mean().rename("fano_factor")).join(counts)
+    if len(ok):
+        summary = summary.join(ok.groupby(keys)["exponent"].mean().rename("exponent"), how="left")
+    else:
+        summary["exponent"] = np.nan
+    return summary.reset_index()[columns]
